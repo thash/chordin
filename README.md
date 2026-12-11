@@ -36,7 +36,7 @@ queries  share of the table's rows each one reads
   q5  WHERE date BETWEEN '2023-01-01' AND '2023-03-31'                   100%  →   35%  2.9× less
   q6  WHERE postcode1 = 'SW1A'                                          0.05%  →   63%  1,224× more  projection candidate
 
-ranking  read: share of the table's rows the queries read, averaged by weight
+ranking  read: share of the table's rows the queries read, averaged over the queries
     #  ORDER BY                              read                 on disk    q1     q2    q3     q4     q5     q6
     1  (county, town, date)                   27%  ███▎          79.7 MiB   13%    46%  1.1%   5.1%    35%    63%
     2  (date, postcode1)                      28%  ███▍          78.6 MiB  100%    21%   14%    18%  0.67%    17%

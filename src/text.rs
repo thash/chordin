@@ -506,9 +506,18 @@ fn ranking(out: &mut String, outcome: &Outcome, a: &Analysis, top: usize, style:
     }
     out.push('\n');
     out.push_str(&style.paint(Tone::Bold, "ranking"));
+    // "By weight" only when some query has one: with none it is a plain average.
+    let weighted = a
+        .queries
+        .iter()
+        .any(|q| (q.weight - 1.0).abs() > f64::EPSILON);
     out.push_str(&style.paint(
         Tone::Dim,
-        "  read: share of the table's rows the queries read, averaged by weight",
+        if weighted {
+            "  read: share of the table's rows the queries read, averaged by their weights"
+        } else {
+            "  read: share of the table's rows the queries read, averaged over the queries"
+        },
     ));
     out.push('\n');
     let mark_column = rows[0].len();
@@ -679,6 +688,7 @@ mod tests {
             "← today",
             "← no key",
             "2  (a)        67%  ████████         10 B  100%  100%  1.0%  ← today",
+            "ranking  read: share of the table's rows the queries read, averaged over the queries",
             "not listed: 1 ordering that reads",
             "CREATE TABLE d.t_chordin AS d.t",
             "ALTER TABLE d.t_chordin ADD PROJECTION by_a (SELECT * ORDER BY a);",

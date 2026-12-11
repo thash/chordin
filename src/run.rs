@@ -145,8 +145,7 @@ impl Runner<'_> {
         if left >= 5 && !self.trials.is_empty() {
             let mean =
                 self.trials.iter().map(|t| t.seconds).sum::<f64>() / self.trials.len() as f64;
-            let minutes = (mean * (left + 1) as f64 / 60.0).ceil() as u64;
-            line.push_str(&format!("  ·  about {} min left", minutes));
+            line.push_str(&format!("  ·  {}", time_left(mean * (left + 1) as f64)));
         }
         if line.chars().count() > LIVE_WIDTH {
             line = line.chars().take(LIVE_WIDTH - 1).collect();
@@ -191,6 +190,16 @@ impl Runner<'_> {
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
         }
+    }
+}
+
+/// `about 20 s left` below a minute (in steps of five seconds), `about 3 min left` above.
+fn time_left(seconds: f64) -> String {
+    if seconds < 57.5 {
+        let steps = (seconds / 5.0).round().max(1.0) as u64;
+        format!("about {} s left", steps * 5)
+    } else {
+        format!("about {} min left", (seconds / 60.0).round() as u64)
     }
 }
 
@@ -515,6 +524,15 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remaining_time() {
+        assert_eq!(time_left(2.0), "about 5 s left");
+        assert_eq!(time_left(17.0), "about 15 s left");
+        assert_eq!(time_left(56.0), "about 55 s left");
+        assert_eq!(time_left(58.0), "about 1 min left");
+        assert_eq!(time_left(400.0), "about 7 min left");
+    }
 
     #[test]
     fn timestamps() {
