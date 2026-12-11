@@ -1,0 +1,30 @@
+# Homebrew formula for chordin: installs the binary built by the release workflow.
+#
+# This file is a template. The release workflow fills in @VERSION@ and @SHA256@ and
+# attaches the result to the GitHub Release as chordin.rb. That file goes into the tap
+# repository as Formula/chordin.rb.
+class Chordin < Formula
+  desc "Brute-force ORDER BY candidates for a ClickHouse table, locally"
+  homepage "https://github.com/thash/chordin"
+  url "https://github.com/thash/chordin/releases/download/v@VERSION@/chordin-@VERSION@-universal-apple-darwin.tar.gz"
+  sha256 "@SHA256@"
+  license "MIT"
+
+  depends_on :macos
+
+  def install
+    bin.install "chordin"
+  end
+
+  def caveats
+    <<~EOS
+      chordin runs `clickhouse local`, so it needs the clickhouse binary on PATH
+      (or its location in --clickhouse / CHORDIN_CLICKHOUSE):
+        brew install --cask clickhouse
+    EOS
+  end
+
+  test do
+    assert_match "chordin #{version}", shell_output("#{bin}/chordin --version")
+  end
+end

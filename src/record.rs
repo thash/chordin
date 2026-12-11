@@ -1,0 +1,485 @@
+//! The record of a run: every input, every trial and the conclusions drawn from them, as
+//! JSON. It is written for a program or an agent that picks the work up later, and it is
+//! what `chordin show` turns back into the report for people.
+//!
+//! The conclusions come first and the trials take one line each, so that the head of the
+//! file answers most questions and the rest can be searched line by line.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::report::{analyze, copy_name, copy_sql, projection_sql, table_name, times_less};
+use crate::run::{Outcome, RunInfo};
+use crate::schema::Table;
+use crate::trial::{QueryMetric, Trial, METHOD};
+use crate::workload::Query;
+
+const FORMAT: &str = "chordin-record/1";
+
+const HOW_TO_READ: [&str; 9] = [
+    "summary holds the conclusions; everything in it is derived from trials and can be recomputed",
+    "read_share: share of the table's rows the queries read under an ordering, averaged over the queries by weight (0.27 = 27%); lower is better and the ranking sorts by it",
+    "trials: one line per ordering, best first; orderings whose read_share prints the same are a tie, which goes to the shorter key, then to the smaller table on disk",
+    "trials[].read_rows, read_bytes, marks, duration_ms, errors: one entry per query, in the order of queries",
+    "trials[].rank is the number the report for people prints; it is null for an ordering that reads no less than a shorter ordering it extends, which that report leaves out",
+    "bytes_on_disk and every row count are those of the trial tables, which hold run.sample_rows rows; when run.table_rows is set the data file is a sample and granules were shrunk to run.granule_rows rows to keep pruning as fine as on the real table",
+    "duration_ms is wall time on the machine that ran the trials, single-threaded; it is not used for the ranking",
+    "summary.projection_candidates: queries the best ordering leaves expensive although another ordering serves them; read_share_with_projections is put together from separate trials, no table with a projection was built",
+    "chordin show <this file> prints the report for people again without running anything",
+];
+
+#[derive(Serialize, Deserialize)]
+struct RunSection {
+    #[serde(flatten)]
+    info: RunInfo,
+    seconds: f64,
+    /// Rows in every trial table.
+    sample_rows: u64,
+    #[serde(default)]
+    measured_with: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Standing {
+    rank: Option<usize>,
+    order_by: Vec<String>,
+    read_share: f64,
+    bytes_on_disk: u64,
+}
+
+#[derive(Serialize)]
+struct QuerySummary {
+    query: String,
+    filter: String,
+    weight: f64,
+    current_rows: u64,
+    best_rows: u64,
+    current_share: f64,
+    best_share: f64,
+    /// Above 1: reads that many times less under the best ordering. Below 1: more.
+    reads_less_by: Option<f64>,
+    least_rows: u64,
+    least_order_by: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectionCandidate {
+    query: String,
+    read_share_under_best: f64,
+    better_order_by: Vec<String>,
+    read_share_under_better: f64,
+    bytes_on_disk_sorted_that_way: u64,
+    sql: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    orderings_tried: usize,
+    orderings_ranked: usize,
+    best: Standing,
+    current: Standing,
+    no_key: Option<Standing>,
+    /// How many times less the queries read under the best ordering than today.
+    reads_less_by: Option<f64>,
+    queries: Vec<QuerySummary>,
+    projection_candidates: Vec<ProjectionCandidate>,
+    read_share_with_projections: Option<f64>,
+    /// Statements that rebuild the table under the best ordering. Empty when the current
+    /// ordering is the best.
+    rebuild_sql: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TrialLine {
+    #[serde(default)]
+    rank: Option<usize>,
+    order_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    current: bool,
+    #[serde(default)]
+    read_share: f64,
+    bytes_on_disk: u64,
+    rows: u64,
+    parts: u64,
+    seconds: f64,
+    read_rows: Vec<u64>,
+    read_bytes: Vec<u64>,
+    marks: Vec<u64>,
+    duration_ms: Vec<u64>,
+    /// Present when a query failed under this ordering: null for the queries that ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<Option<String>>,
+}
+
+#[derive(Serialize)]
+struct RecordOut<'a> {
+    format: &'static str,
+    how_to_read: &'static [&'static str],
+    run: RunSection,
+    summary: Summary,
+    table: &'a Table,
+    queries: &'a [Query],
+    trials: Vec<TrialLine>,
+    notes: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct RecordIn {
+    format: String,
+    run: RunSection,
+    table: Table,
+    queries: Vec<Query>,
+    trials: Vec<TrialLine>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+/// Shares keep six decimals: enough to tell any two orderings apart, short enough to read.
+fn share(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
+}
+
+fn hundredths(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// The record of a run as JSON text.
+pub fn write(outcome: &Outcome) -> Result<String> {
+    let a = analyze(outcome)?;
+    let total = outcome.total_rows as f64;
+    let standing = |trial: usize| Standing {
+        rank: a.rank(trial),
+        order_by: outcome.trials[trial].key.clone(),
+        read_share: share(a.scores[trial]),
+        bytes_on_disk: outcome.trials[trial].bytes_on_disk,
+    };
+    let improved = a.best != a.current;
+    let best_key = &outcome.trials[a.best].key;
+    let target = if improved {
+        copy_name(&outcome.table)
+    } else {
+        table_name(&outcome.table)
+    };
+    let with_sql = !outcome.table.fixed_key_set();
+
+    let summary = Summary {
+        orderings_tried: outcome.trials.len(),
+        orderings_ranked: a.listed.iter().filter(|l| **l).count(),
+        best: standing(a.best),
+        current: standing(a.current),
+        no_key: a.no_key.map(standing),
+        reads_less_by: times_less(a.scores[a.current], a.scores[a.best]).map(hundredths),
+        queries: a
+            .queries
+            .iter()
+            .map(|q| QuerySummary {
+                query: q.label.clone(),
+                filter: q.filter.clone(),
+                weight: q.weight,
+                current_rows: q.current_rows,
+                best_rows: q.best_rows,
+                current_share: share(q.current_rows as f64 / total),
+                best_share: share(q.best_rows as f64 / total),
+                reads_less_by: times_less(q.current_rows as f64, q.best_rows as f64)
+                    .map(|t| (t * 1e4).round() / 1e4),
+                least_rows: q.least_rows,
+                least_order_by: q.least_order_by.clone(),
+            })
+            .collect(),
+        projection_candidates: a
+            .hints
+            .iter()
+            .map(|h| ProjectionCandidate {
+                query: h.query.clone(),
+                read_share_under_best: share(h.read_share_under_best),
+                better_order_by: h.better_order_by.clone(),
+                read_share_under_better: share(h.read_share_under_better),
+                bytes_on_disk_sorted_that_way: h.better_bytes_on_disk,
+                sql: if with_sql {
+                    projection_sql(&target, &h.better_order_by)
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect(),
+        read_share_with_projections: a.with_projections.map(share),
+        rebuild_sql: if improved {
+            copy_sql(&outcome.table, best_key)
+        } else {
+            Vec::new()
+        },
+    };
+
+    let trials = a
+        .order
+        .iter()
+        .map(|&index| {
+            let trial = &outcome.trials[index];
+            let column = |f: fn(&QueryMetric) -> u64| trial.queries.iter().map(f).collect();
+            TrialLine {
+                rank: a.rank(index),
+                order_by: trial.key.clone(),
+                current: index == a.current,
+                read_share: share(a.scores[index]),
+                bytes_on_disk: trial.bytes_on_disk,
+                rows: trial.rows,
+                parts: trial.parts,
+                seconds: hundredths(trial.seconds),
+                read_rows: column(|m| m.read_rows),
+                read_bytes: column(|m| m.read_bytes),
+                marks: column(|m| m.marks),
+                duration_ms: column(|m| m.duration_ms),
+                errors: if trial.queries.iter().any(|m| m.error.is_some()) {
+                    trial.queries.iter().map(|m| m.error.clone()).collect()
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect();
+
+    let record = RecordOut {
+        format: FORMAT,
+        how_to_read: &HOW_TO_READ,
+        run: RunSection {
+            info: outcome.run.clone(),
+            seconds: hundredths(outcome.seconds),
+            sample_rows: outcome.total_rows,
+            measured_with: METHOD.iter().map(|m| m.to_string()).collect(),
+        },
+        summary,
+        table: &outcome.table,
+        queries: &outcome.queries,
+        trials,
+        notes: &outcome.notes,
+    };
+    let value = serde_json::to_value(&record).context("could not serialize the record")?;
+    let mut text = String::new();
+    layout(&mut text, &value, 0, false);
+    text.push('\n');
+    Ok(text)
+}
+
+/// Reads a record back into what a run returns.
+pub fn read(text: &str) -> Result<Outcome> {
+    let record: RecordIn = serde_json::from_str(text).context("not a chordin record")?;
+    if !record.format.starts_with("chordin-record/") {
+        bail!("not a chordin record: format is {:?}", record.format);
+    }
+    if record.run.sample_rows == 0 {
+        bail!("the record has no rows in its trial tables");
+    }
+    let queries = record.queries.len();
+    let mut trials = Vec::with_capacity(record.trials.len());
+    for line in record.trials {
+        let complete = [
+            line.read_rows.len(),
+            line.read_bytes.len(),
+            line.marks.len(),
+            line.duration_ms.len(),
+        ]
+        .iter()
+        .all(|n| *n == queries)
+            && (line.errors.is_empty() || line.errors.len() == queries);
+        if !complete {
+            bail!(
+                "the trial for ORDER BY ({}) does not have one entry per query",
+                line.order_by.join(", ")
+            );
+        }
+        let metrics = (0..queries)
+            .map(|i| QueryMetric {
+                read_rows: line.read_rows[i],
+                read_bytes: line.read_bytes[i],
+                marks: line.marks[i],
+                duration_ms: line.duration_ms[i],
+                error: line.errors.get(i).cloned().flatten(),
+            })
+            .collect();
+        trials.push(Trial {
+            key: line.order_by,
+            queries: metrics,
+            rows: line.rows,
+            bytes_on_disk: line.bytes_on_disk,
+            parts: line.parts,
+            seconds: line.seconds,
+        });
+    }
+    Ok(Outcome {
+        run: record.run.info,
+        current: record.table.sorting_key.clone(),
+        table: record.table,
+        queries: record.queries,
+        trials,
+        total_rows: record.run.sample_rows,
+        notes: record.notes,
+        seconds: record.run.seconds,
+        work_dir: None,
+    })
+}
+
+/// Arrays under these keys get one line per element, however long the element is.
+const ONE_LINE_PER_ELEMENT: [&str; 3] = ["trials", "queries", "columns"];
+/// Anything else stays on one line up to this many characters.
+const ONE_LINE_UP_TO: usize = 100;
+
+/// `{"a": 1, "b": [2, 3]}`.
+fn one_line(out: &mut String, value: &Value) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                one_line(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push_str(": ");
+                one_line(out, item);
+            }
+            out.push('}');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// Pretty-prints `value`: short values on one line, long ones with a line per member.
+fn layout(out: &mut String, value: &Value, indent: usize, elements_on_one_line: bool) {
+    let mut flat = String::new();
+    one_line(&mut flat, value);
+    let short = flat.chars().count() + indent <= ONE_LINE_UP_TO;
+    let pad = " ".repeat(indent + 2);
+    match value {
+        Value::Array(items) if !items.is_empty() && (!short || elements_on_one_line) => {
+            out.push_str("[\n");
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(&pad);
+                if elements_on_one_line {
+                    one_line(out, item);
+                } else {
+                    layout(out, item, indent + 2, false);
+                }
+                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
+            }
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
+        Value::Object(map) if !map.is_empty() && (!short || indent == 0) => {
+            out.push_str("{\n");
+            for (i, (key, item)) in map.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push_str(": ");
+                layout(
+                    out,
+                    item,
+                    indent + 2,
+                    ONE_LINE_PER_ELEMENT.contains(&key.as_str()),
+                );
+                out.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
+            }
+            out.push_str(&" ".repeat(indent));
+            out.push('}');
+        }
+        _ => out.push_str(&flat),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_reads_back_as_the_same_run() {
+        let mut outcome = crate::report::tests::outcome(
+            &[
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT count() FROM d.t WHERE a = 1",
+            ],
+            &[
+                (&["a"], &[1000, 10], 10),
+                (&[], &[1000, 1000], 12),
+                (&["b"], &[20, 500], 11),
+                (&["b", "a"], &[20, 500], 13),
+            ],
+        );
+        outcome.trials[3].queries[1].error = Some("Code: 277. Index is not used".to_string());
+        outcome.notes.push("a note".to_string());
+        outcome.run.table_rows = Some(7000);
+
+        let text = write(&outcome).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["format"], "chordin-record/1");
+        assert_eq!(value["run"]["sample_rows"], 1000);
+        assert_eq!(value["run"]["table_rows"], 7000);
+        assert_eq!(value["summary"]["best"]["order_by"][0], "b");
+        assert_eq!(value["summary"]["current"]["rank"], 2);
+        // (a) reads 50.5% of the table over the two queries, (b) 26%.
+        assert_eq!(value["summary"]["reads_less_by"], 1.94);
+        assert_eq!(value["summary"]["queries"][0]["reads_less_by"], 50.0);
+        assert_eq!(
+            value["summary"]["projection_candidates"][0]["sql"][0],
+            "ALTER TABLE d.t_chordin ADD PROJECTION by_a (SELECT * ORDER BY a);"
+        );
+        assert_eq!(value["trials"][0]["rank"], 1);
+        // (b, a) reads no less than (b), so it has no rank; the keyless table comes last.
+        assert_eq!(value["trials"][2]["order_by"][1], "a");
+        assert!(value["trials"][2]["rank"].is_null());
+        assert_eq!(value["trials"][3]["rank"], 3);
+        assert_eq!(value["summary"]["orderings_ranked"], 3);
+        assert_eq!(value["trials"][1]["current"], true);
+        assert!(value["trials"][0].get("current").is_none());
+        // The conclusions come before the data, and every trial has a line of its own.
+        assert!(text.find("\"summary\"").unwrap() < text.find("\"trials\"").unwrap());
+        let lines = text.lines().filter(|l| l.contains("\"read_rows\"")).count();
+        assert_eq!(lines, 4);
+
+        let again = read(&text).unwrap();
+        assert_eq!(again.current, ["a"]);
+        assert_eq!(again.total_rows, 1000);
+        assert_eq!(again.trials.len(), 4);
+        assert_eq!(
+            again
+                .trials
+                .iter()
+                .find(|t| t.key == ["b", "a"])
+                .unwrap()
+                .queries[1]
+                .error
+                .as_deref(),
+            Some("Code: 277. Index is not used")
+        );
+        // Written again, the record is the same text.
+        assert_eq!(write(&again).unwrap(), text);
+
+        assert!(read("{\"format\": \"something else\"}").is_err());
+    }
+
+    #[test]
+    fn layout_keeps_short_values_on_one_line() {
+        let value: Value = serde_json::from_str(
+            r#"{"format": "x", "best": {"rank": 1, "order_by": ["a", "b"]},
+                "trials": [{"rank": 1, "read_rows": [1, 2]}, {"rank": 2, "read_rows": [3, 4]}],
+                "notes": []}"#,
+        )
+        .unwrap();
+        let mut text = String::new();
+        layout(&mut text, &value, 0, false);
+        assert_eq!(
+            text,
+            "{\n  \"format\": \"x\",\n  \"best\": {\"rank\": 1, \"order_by\": [\"a\", \"b\"]},\n  \"trials\": [\n    {\"rank\": 1, \"read_rows\": [1, 2]},\n    {\"rank\": 2, \"read_rows\": [3, 4]}\n  ],\n  \"notes\": []\n}"
+        );
+        // Whatever the layout, it is still the same JSON.
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+}

@@ -1,0 +1,390 @@
+//! The table under test: read from a CREATE TABLE statement, described by clickhouse-local,
+//! and rebuilt with a different ORDER BY for every trial.
+
+use std::path::Path;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::local::{Local, Mode};
+use crate::sql;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Column {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// Empty, DEFAULT, MATERIALIZED, ALIAS or EPHEMERAL.
+    pub default_kind: String,
+    pub default_expression: String,
+    /// Empty or the whole `CODEC(...)` clause.
+    pub compression_codec: String,
+}
+
+impl Column {
+    /// Columns that receive values from the sample file.
+    pub fn is_stored_input(&self) -> bool {
+        self.default_kind.is_empty() || self.default_kind == "DEFAULT"
+    }
+
+    /// Whether the column can stand alone as a sorting key expression.
+    pub fn can_be_key(&self) -> bool {
+        if self.default_kind == "ALIAS" || self.default_kind == "EPHEMERAL" {
+            return false;
+        }
+        let inner = self
+            .type_name
+            .strip_prefix("LowCardinality(")
+            .unwrap_or(&self.type_name);
+        const NOT_SORTABLE: [&str; 11] = [
+            "Nullable(",
+            "Array(",
+            "Map(",
+            "Tuple(",
+            "Nested(",
+            "JSON",
+            "Object(",
+            "Variant(",
+            "Dynamic",
+            "AggregateFunction(",
+            "SimpleAggregateFunction(",
+        ];
+        !NOT_SORTABLE.iter().any(|p| inner.starts_with(p))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TableRow {
+    engine: String,
+    engine_full: String,
+    partition_key: String,
+    sorting_key: String,
+    primary_key: String,
+    sampling_key: String,
+    skip_indexes: u64,
+    projections: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Table {
+    pub database: String,
+    pub name: String,
+    /// Engine as clickhouse-local creates it, e.g. `ReplacingMergeTree` for a
+    /// `SharedReplacingMergeTree` table.
+    pub engine: String,
+    pub engine_args: Vec<String>,
+    pub partition_key: String,
+    /// The ORDER BY the table has today, one entry per expression.
+    pub sorting_key: Vec<String>,
+    /// Table settings carried over to the trial tables, as `name = value`.
+    pub settings: Vec<String>,
+    pub columns: Vec<Column>,
+    /// Parts of the definition the trial tables do not reproduce.
+    pub notes: Vec<String>,
+}
+
+/// Settings that change how a sorting key behaves and exist in every build.
+const CARRIED_SETTINGS: [&str; 2] = ["index_granularity", "allow_nullable_key"];
+
+impl Table {
+    /// Reads the CREATE TABLE statement from `schema_file`, creates the table in a scratch
+    /// database under `work` and asks clickhouse-local what it is made of.
+    pub fn load(
+        local: &Local,
+        work: &Path,
+        schema_file: &Path,
+        wanted: Option<&str>,
+    ) -> Result<Table> {
+        let text = std::fs::read_to_string(schema_file)
+            .with_context(|| format!("could not read {}", schema_file.display()))?;
+        let mut found: Vec<(Option<String>, String, String)> = sql::split_statements(&text)
+            .into_iter()
+            .filter_map(|stmt| sql::parse_table_name(&stmt).map(|(db, name)| (db, name, stmt)))
+            .collect();
+        if found.is_empty() {
+            bail!("no CREATE TABLE statement in {}", schema_file.display());
+        }
+        let (database, name, statement) = match wanted {
+            Some(w) => {
+                let position = found
+                    .iter()
+                    .position(|(db, name, _)| {
+                        name == w || format!("{}.{}", db.as_deref().unwrap_or("default"), name) == w
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("{} has no CREATE TABLE for {}", schema_file.display(), w)
+                    })?;
+                found.swap_remove(position)
+            }
+            None if found.len() == 1 => found.swap_remove(0),
+            None => {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|(db, name, _)| format!("{}.{}", db.as_deref().unwrap_or("default"), name))
+                    .collect();
+                bail!(
+                    "{} has several CREATE TABLE statements ({}); pick one with --table",
+                    schema_file.display(),
+                    names.join(", ")
+                );
+            }
+        };
+        let database = database.unwrap_or_else(|| "default".to_string());
+
+        let scratch = work.join("schema");
+        if scratch.exists() {
+            std::fs::remove_dir_all(&scratch)
+                .with_context(|| format!("could not clear {}", scratch.display()))?;
+        }
+        let create = format!(
+            "CREATE DATABASE IF NOT EXISTS {};\n{}\n;\n",
+            sql::quote_ident(&database),
+            sql::rewrite_engine(&statement)?
+        );
+        local
+            .run(&scratch, &create, Mode::Strict)
+            .context("the CREATE TABLE statement does not run on clickhouse-local")?;
+
+        let describe = format!(
+            "SELECT engine, engine_full, partition_key, sorting_key, primary_key, sampling_key, \
+             (SELECT count() FROM system.data_skipping_indices WHERE database = {db} AND table = {table}) AS skip_indexes, \
+             (SELECT count() FROM system.projections WHERE database = {db} AND table = {table}) AS projections \
+             FROM system.tables WHERE database = {db} AND name = {table} \
+             FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0;\n\
+             SELECT name, type, default_kind, default_expression, compression_codec \
+             FROM system.columns WHERE database = {db} AND table = {table} \
+             ORDER BY position FORMAT JSONEachRow;\n",
+            db = sql::quote_str(&database),
+            table = sql::quote_str(&name)
+        );
+        let out = local.run(&scratch, &describe, Mode::Strict)?;
+        let mut lines = out.lines().filter(|l| !l.trim().is_empty());
+        let first = lines
+            .next()
+            .ok_or_else(|| anyhow!("table {}.{} was not created", database, name))?;
+        let row: TableRow =
+            serde_json::from_str(first).context("unexpected system.tables output")?;
+        let columns: Vec<Column> = lines
+            .map(|l| serde_json::from_str::<Column>(l).context("unexpected system.columns output"))
+            .collect::<Result<_>>()?;
+
+        let engine_clause = sql::find_engine(&format!("ENGINE = {}", row.engine_full));
+        let engine_args = engine_clause.map(|c| c.args).unwrap_or_default();
+
+        let mut settings = Vec::new();
+        if let Some(at) = sql::find_keyword(&row.engine_full, "SETTINGS") {
+            for item in sql::split_top_level(&row.engine_full[at + "SETTINGS".len()..], b',') {
+                let setting = item.split('=').next().unwrap_or("").trim();
+                if CARRIED_SETTINGS.contains(&setting) {
+                    settings.push(item);
+                }
+            }
+        }
+
+        let sorting_key = sql::parse_key_list(&row.sorting_key);
+        let mut notes = Vec::new();
+        if sql::parse_key_list(&row.primary_key) != sorting_key {
+            notes.push(format!(
+                "PRIMARY KEY ({}) differs from ORDER BY; trial tables use the whole ORDER BY as primary key",
+                row.primary_key
+            ));
+        }
+        if !row.sampling_key.is_empty() {
+            notes.push(format!(
+                "SAMPLE BY {} is not carried over to the trial tables",
+                row.sampling_key
+            ));
+        }
+        if sql::find_keyword(&row.engine_full, "TTL").is_some() {
+            notes.push("TTL is not carried over to the trial tables".to_string());
+        }
+        if row.skip_indexes > 0 {
+            notes.push(format!(
+                "{} skip index(es) not carried over to the trial tables; queries they serve read more here than on the real table",
+                row.skip_indexes
+            ));
+        }
+        if row.projections > 0 {
+            notes.push(format!(
+                "{} projection(s) not carried over to the trial tables; queries they serve read more here than on the real table",
+                row.projections
+            ));
+        }
+
+        Ok(Table {
+            database,
+            name,
+            engine: row.engine,
+            engine_args,
+            partition_key: row.partition_key,
+            sorting_key,
+            settings,
+            columns,
+            notes,
+        })
+    }
+
+    pub fn qualified(&self) -> String {
+        format!(
+            "{}.{}",
+            sql::quote_ident(&self.database),
+            sql::quote_ident(&self.name)
+        )
+    }
+
+    /// For every engine but plain MergeTree the sorting key also decides which rows count as
+    /// the same row (ReplacingMergeTree, SummingMergeTree, ...). Adding or removing a key
+    /// column would change the data itself, so only the order of the existing columns is free.
+    pub fn fixed_key_set(&self) -> bool {
+        self.engine != "MergeTree"
+    }
+
+    /// Rows per granule in the table as it is defined.
+    pub fn index_granularity(&self) -> u64 {
+        self.settings
+            .iter()
+            .find_map(|s| {
+                let (name, value) = s.split_once('=')?;
+                (name.trim() == "index_granularity")
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+            .unwrap_or(8192)
+    }
+
+    /// The CREATE TABLE statement with another ORDER BY. `granule_rows` replaces the
+    /// table's `index_granularity` when the trial table holds a sample (see
+    /// [`scaled_granularity`]).
+    pub fn create_sql(&self, key: &[String], granule_rows: Option<u64>) -> String {
+        let columns: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| {
+                let mut line = format!("    {} {}", sql::quote_ident(&c.name), c.type_name);
+                if !c.default_kind.is_empty() {
+                    line.push(' ');
+                    line.push_str(&c.default_kind);
+                    if !c.default_expression.is_empty() {
+                        line.push(' ');
+                        line.push_str(&c.default_expression);
+                    }
+                }
+                if !c.compression_codec.is_empty() {
+                    line.push(' ');
+                    line.push_str(&c.compression_codec);
+                }
+                line
+            })
+            .collect();
+        let mut ddl = format!(
+            "CREATE TABLE {} (\n{}\n) ENGINE = {}",
+            self.qualified(),
+            columns.join(",\n"),
+            sql::render_engine(&self.engine, &self.engine_args)
+        );
+        if !self.partition_key.is_empty() {
+            ddl.push_str(&format!(" PARTITION BY {}", self.partition_key));
+        }
+        ddl.push_str(&format!(" ORDER BY {}", render_key(key)));
+        let mut settings: Vec<String> = self.settings.clone();
+        if let Some(rows) = granule_rows {
+            settings.retain(|s| s.split('=').next().map(str::trim) != Some("index_granularity"));
+            settings.push(format!("index_granularity = {}", rows));
+        }
+        if !settings.is_empty() {
+            ddl.push_str(&format!(" SETTINGS {}", settings.join(", ")));
+        }
+        ddl
+    }
+}
+
+/// Rows per granule for a trial table that holds `sample_rows` of a table with `table_rows`.
+///
+/// A granule is a fixed number of rows. With a seventh of the rows and the same granule
+/// size, one granule covers seven times as much of the data, and a key prunes far less on
+/// the sample than it does on the real table. Shrinking the granule by the sampling ratio
+/// keeps the share of the data per granule the same.
+pub fn scaled_granularity(base: u64, sample_rows: u64, table_rows: u64) -> u64 {
+    if sample_rows == 0 || table_rows <= sample_rows {
+        return base;
+    }
+    let scaled = (base as f64 * sample_rows as f64 / table_rows as f64).round() as u64;
+    scaled.max(1)
+}
+
+/// `(a, b)` for a key, `tuple()` for no key.
+pub fn render_key(key: &[String]) -> String {
+    if key.is_empty() {
+        "tuple()".to_string()
+    } else {
+        format!("({})", key.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str, type_name: &str, default_kind: &str) -> Column {
+        Column {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            default_kind: default_kind.to_string(),
+            default_expression: if default_kind.is_empty() {
+                String::new()
+            } else {
+                "a % 7".to_string()
+            },
+            compression_codec: String::new(),
+        }
+    }
+
+    #[test]
+    fn key_eligibility() {
+        assert!(column("a", "UInt32", "").can_be_key());
+        assert!(column("a", "LowCardinality(String)", "").can_be_key());
+        assert!(column("a", "UInt8", "MATERIALIZED").can_be_key());
+        assert!(!column("a", "Nullable(String)", "").can_be_key());
+        assert!(!column("a", "LowCardinality(Nullable(String))", "").can_be_key());
+        assert!(!column("a", "Array(String)", "").can_be_key());
+        assert!(!column("a", "UInt32", "ALIAS").can_be_key());
+    }
+
+    #[test]
+    fn rebuilds_the_definition_with_another_key() {
+        let table = Table {
+            database: "d".to_string(),
+            name: "t".to_string(),
+            engine: "ReplacingMergeTree".to_string(),
+            engine_args: vec!["v".to_string()],
+            partition_key: "toYear(c)".to_string(),
+            sorting_key: vec!["a".to_string()],
+            settings: vec!["index_granularity = 4096".to_string()],
+            columns: vec![
+                column("a", "UInt32", ""),
+                column("m", "UInt8", "MATERIALIZED"),
+            ],
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            table.create_sql(&["c".to_string(), "a".to_string()], None),
+            "CREATE TABLE `d`.`t` (\n    `a` UInt32,\n    `m` UInt8 MATERIALIZED a % 7\n) ENGINE = ReplacingMergeTree(v) PARTITION BY toYear(c) ORDER BY (c, a) SETTINGS index_granularity = 4096"
+        );
+        assert!(table.create_sql(&[], None).contains("ORDER BY tuple()"));
+        assert_eq!(table.index_granularity(), 4096);
+        assert!(table
+            .create_sql(&["a".to_string()], Some(585))
+            .ends_with("ORDER BY (a) SETTINGS index_granularity = 585"));
+        assert!(table.fixed_key_set());
+    }
+
+    #[test]
+    fn granules_shrink_with_the_sample() {
+        // UK price paid: 4,544,811 of 31,791,593 rows.
+        assert_eq!(scaled_granularity(8192, 4_544_811, 31_791_593), 1171);
+        // Not a sample, or no row count given for the table: unchanged.
+        assert_eq!(scaled_granularity(8192, 1000, 1000), 8192);
+        assert_eq!(scaled_granularity(8192, 1000, 10), 8192);
+        assert_eq!(scaled_granularity(8192, 1, 1_000_000_000), 1);
+    }
+}

@@ -1,0 +1,67 @@
+# Draft of the release workflow. It does nothing while it sits in packaging/.
+# To use it, move it to .github/workflows/release.yml.
+#
+# Pushing a tag such as v0.1.0 then builds chordin for Apple Silicon and Intel Macs,
+# joins the two into one universal binary and creates a GitHub Release with:
+#   chordin-<version>-universal-apple-darwin.tar.gz
+#   SHA256SUMS
+#   chordin.rb   (the Homebrew formula for this release, see packaging/homebrew/)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  macos:
+    # macos-latest is an arm64 runner. The Intel half is cross-compiled on it.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install the Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build and package
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir stage dist
+          lipo -create -output stage/chordin \
+            target/aarch64-apple-darwin/release/chordin \
+            target/x86_64-apple-darwin/release/chordin
+          lipo -info stage/chordin
+          # The linker signs only the arm64 half. Sign the whole file ad hoc.
+          codesign --force --sign - stage/chordin
+          cp LICENSE README.md stage/
+          tar -C stage -czf "dist/chordin-$VERSION-universal-apple-darwin.tar.gz" chordin LICENSE README.md
+          (cd dist && shasum -a 256 *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Write the Homebrew formula for this release
+        run: |
+          sha256=$(awk '{ print $1 }' dist/SHA256SUMS)
+          sed -e "s/@VERSION@/$VERSION/g" \
+              -e "s/@SHA256@/$sha256/" \
+              -e '/^#$/,/^# repository as Formula/d' \
+              packaging/homebrew/chordin.rb.in > dist/chordin.rb
+          cat dist/chordin.rb
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

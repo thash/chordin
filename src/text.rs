@@ -1,0 +1,729 @@
+//! The report for a person at a terminal: what to change, what it buys and what it costs,
+//! before any table of numbers.
+
+use anyhow::Result;
+
+use crate::report::{
+    analyze, copy_name, copy_sql, factor, human_bytes, human_seconds, pct, projection_sql,
+    table_name, thousands, times_less, Analysis,
+};
+use crate::run::Outcome;
+use crate::schema::render_key;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Plain,
+    Bold,
+    Dim,
+    /// Reads less than today.
+    Good,
+    /// Reads more than today.
+    Bad,
+    /// The ordering the table has today.
+    Today,
+    /// The ordering that reads least.
+    Best,
+    Sql,
+}
+
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub color: bool,
+}
+
+impl Style {
+    pub fn paint(&self, tone: Tone, text: &str) -> String {
+        let code = match tone {
+            Tone::Plain => return text.to_string(),
+            Tone::Bold => "1",
+            Tone::Dim => "2",
+            Tone::Good => "32",
+            Tone::Bad => "31",
+            Tone::Today => "33",
+            Tone::Best => "1;32",
+            Tone::Sql => "36",
+        };
+        if !self.color || text.is_empty() {
+            text.to_string()
+        } else {
+            format!("\x1b[{}m{}\x1b[0m", code, text)
+        }
+    }
+}
+
+struct Cell {
+    text: String,
+    tone: Tone,
+}
+
+fn cell(text: impl Into<String>, tone: Tone) -> Cell {
+    Cell {
+        text: text.into(),
+        tone,
+    }
+}
+
+fn plain(text: impl Into<String>) -> Cell {
+    cell(text, Tone::Plain)
+}
+
+/// Pads the cells into columns. Widths are taken from the text alone, the color goes on
+/// afterwards, so the columns line up with and without it.
+fn render_table(rows: &[Vec<Cell>], left_aligned: &[usize], indent: &str, style: Style) -> String {
+    let columns = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|cell| cell.text.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::from(indent);
+        for (c, cell) in row.iter().enumerate() {
+            if c > 0 {
+                line.push_str("  ");
+            }
+            let pad = " ".repeat(widths[c] - cell.text.chars().count());
+            let text = style.paint(cell.tone, &cell.text);
+            if left_aligned.contains(&c) {
+                line.push_str(&text);
+                line.push_str(&pad);
+            } else {
+                line.push_str(&pad);
+                line.push_str(&text);
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// A horizontal bar of `width` characters at most, in eighths of a character.
+fn bar(share: f64, width: usize) -> String {
+    const PARTIAL: [char; 7] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let eighths = (share.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
+    let mut out = "█".repeat(eighths / 8);
+    if !eighths.is_multiple_of(8) {
+        out.push(PARTIAL[eighths % 8 - 1]);
+    }
+    if out.is_empty() && share > 0.0 {
+        out.push(PARTIAL[0]);
+    }
+    out
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max - 1).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// Breaks prose into lines of `width` characters at most.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+const PROSE_WIDTH: usize = 92;
+
+fn prose(out: &mut String, text: &str) {
+    for line in wrap(text, PROSE_WIDTH) {
+        out.push_str("  ");
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+fn sql_block(out: &mut String, statements: &[String], style: Style) {
+    out.push('\n');
+    for statement in statements {
+        for line in statement.lines() {
+            out.push_str("    ");
+            out.push_str(&style.paint(Tone::Sql, line));
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+}
+
+/// What happened to the rows a query reads.
+enum Change {
+    Less(Option<f64>),
+    More(Option<f64>),
+    Same,
+}
+
+/// Below this ratio two readings count as the same.
+const NOTICEABLE: f64 = 1.05;
+
+fn change(before: u64, after: u64) -> Change {
+    match times_less(before as f64, after as f64) {
+        Some(t) if t >= NOTICEABLE => Change::Less(Some(t)),
+        Some(t) if t <= 1.0 / NOTICEABLE => Change::More(Some(1.0 / t)),
+        Some(_) => Change::Same,
+        None if before == after => Change::Same,
+        None if after == 0 => Change::Less(None),
+        None => Change::More(None),
+    }
+}
+
+impl Change {
+    fn cell(&self) -> Cell {
+        match self {
+            Change::Less(Some(t)) => cell(format!("{}× less", factor(*t)), Tone::Good),
+            Change::Less(None) => cell("reads nothing", Tone::Good),
+            Change::More(Some(t)) => cell(format!("{}× more", factor(*t)), Tone::Bad),
+            Change::More(None) => cell("read nothing before", Tone::Bad),
+            Change::Same => cell("same", Tone::Dim),
+        }
+    }
+}
+
+/// The tone of a reading next to what the same query reads today: green from half, red
+/// from double.
+fn against_today(rows: u64, today: u64) -> Tone {
+    if rows.saturating_mul(2) <= today && today > 0 {
+        Tone::Good
+    } else if rows >= today.saturating_mul(2) && rows > 0 {
+        Tone::Bad
+    } else {
+        Tone::Plain
+    }
+}
+
+/// Per-query columns are left out of the ranking beyond this many queries.
+const QUERY_COLUMNS_UP_TO: usize = 8;
+
+pub fn render(outcome: &Outcome, top: usize, style: Style) -> Result<String> {
+    let a = analyze(outcome)?;
+    let mut out = String::new();
+    headline(&mut out, outcome, &a, style);
+    queries(&mut out, outcome, &a, style);
+    ranking(&mut out, outcome, &a, top, style);
+    next(&mut out, outcome, &a, style);
+    if !outcome.notes.is_empty() {
+        out.push('\n');
+        out.push_str(&style.paint(Tone::Bold, "notes"));
+        out.push('\n');
+        for note in &outcome.notes {
+            for (i, line) in wrap(note, PROSE_WIDTH).iter().enumerate() {
+                out.push_str(if i == 0 { "  " } else { "    " });
+                out.push_str(&style.paint(Tone::Dim, line));
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
+    let dot = style.paint(Tone::Dim, "  ·  ");
+    out.push_str(&format!(
+        "{}{dot}{}{dot}{}\n",
+        style.paint(Tone::Bold, &format!("chordin {}", outcome.run.chordin)),
+        table_name(&outcome.table),
+        outcome.table.engine,
+    ));
+    let rows = match outcome.run.table_rows {
+        Some(table_rows) if table_rows > outcome.total_rows => format!(
+            "{} rows, a sample of {}",
+            thousands(outcome.total_rows),
+            thousands(table_rows)
+        ),
+        _ => format!("{} rows", thousands(outcome.total_rows)),
+    };
+    out.push_str(&style.paint(
+        Tone::Dim,
+        &format!(
+            "{}  ·  {} queries  ·  {} orderings tried in {}",
+            rows,
+            outcome.queries.len(),
+            outcome.trials.len(),
+            human_seconds(outcome.seconds)
+        ),
+    ));
+    out.push_str("\n\n");
+
+    const BAR: usize = 32;
+    let today = &outcome.trials[a.current];
+    let best = &outcome.trials[a.best];
+    let (today_share, best_share) = (a.scores[a.current], a.scores[a.best]);
+    let improved = a.best != a.current;
+    let mut rows = vec![vec![
+        cell("today", Tone::Today),
+        plain(format!("ORDER BY {}", render_key(&today.key))),
+        plain(pct(today_share)),
+        cell(bar(today_share, BAR), Tone::Today),
+    ]];
+    if improved {
+        rows.push(vec![
+            cell("best", Tone::Best),
+            cell(format!("ORDER BY {}", render_key(&best.key)), Tone::Bold),
+            cell(pct(best_share), Tone::Best),
+            cell(bar(best_share, BAR), Tone::Good),
+        ]);
+    }
+    out.push_str(&render_table(&rows, &[0, 1, 3], "  ", style));
+    out.push('\n');
+
+    if !improved {
+        prose(
+            out,
+            &format!(
+                "None of the other {} orderings reads less of the table than the one it has today.",
+                outcome.trials.len() - 1
+            ),
+        );
+        return;
+    }
+    match times_less(today_share, best_share) {
+        Some(t) if t >= NOTICEABLE => out.push_str(&format!(
+            "  The queries read {} of the table: {} on average instead of {}.\n",
+            style.paint(Tone::Best, &format!("{}× less", factor(t))),
+            pct(best_share),
+            pct(today_share)
+        )),
+        _ => {
+            let gain = if best.key.len() < today.key.len() {
+                "with a shorter key"
+            } else if best.bytes_on_disk < today.bytes_on_disk {
+                "in a smaller table"
+            } else {
+                "with another key"
+            };
+            prose(
+                out,
+                &format!(
+                    "The queries read as much of the table as today, {} on average, {}.",
+                    pct(best_share),
+                    gain
+                ),
+            );
+        }
+    }
+
+    let (mut less, mut same) = (0, 0);
+    let mut more: Vec<&str> = Vec::new();
+    for query in &a.queries {
+        match change(query.current_rows, query.best_rows) {
+            Change::Less(_) => less += 1,
+            Change::More(_) => more.push(&query.label),
+            Change::Same => same += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if less > 0 {
+        parts.push(format!("{} read less", less));
+    }
+    if !more.is_empty() {
+        parts.push(format!(
+            "{} {} more ({})",
+            more.len(),
+            if more.len() == 1 { "reads" } else { "read" },
+            more.join(", ")
+        ));
+    }
+    if same > 0 {
+        parts.push(format!("{} the same", same));
+    }
+    // With a single query the line above has said it all.
+    if less == a.queries.len() && less > 1 {
+        prose(out, &format!("All {} queries read less.", less));
+    } else if a.queries.len() > 1 {
+        prose(
+            out,
+            &format!("Of the {} queries: {}.", a.queries.len(), parts.join(", ")),
+        );
+    }
+
+    let growth = if today.bytes_on_disk > 0 {
+        format!(
+            " ({:+.0}%)",
+            (best.bytes_on_disk as f64 / today.bytes_on_disk as f64 - 1.0) * 100.0
+        )
+    } else {
+        String::new()
+    };
+    prose(
+        out,
+        &format!(
+            "On disk these rows take {} today and {} under the best ordering{}.",
+            human_bytes(today.bytes_on_disk),
+            human_bytes(best.bytes_on_disk),
+            growth
+        ),
+    );
+}
+
+fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
+    let total = outcome.total_rows as f64;
+    let improved = a.best != a.current;
+    let weighted = a
+        .queries
+        .iter()
+        .any(|q| (q.weight - 1.0).abs() > f64::EPSILON);
+
+    let mut header = vec![plain(""), plain("")];
+    if weighted {
+        header.push(cell("weight", Tone::Dim));
+    }
+    header.push(cell("today", Tone::Dim));
+    if improved {
+        header.extend([plain(""), cell("best", Tone::Dim)]);
+    }
+    let numbers = header.len();
+    let mut rows = vec![header];
+    for query in &a.queries {
+        let mut row = vec![
+            cell(&query.label, Tone::Bold),
+            plain(shorten(&query.filter, 64)),
+        ];
+        if weighted {
+            row.push(plain(format!("×{}", query.weight)));
+        }
+        row.push(plain(pct(query.current_rows as f64 / total)));
+        if improved {
+            let delta = change(query.current_rows, query.best_rows);
+            let tone = match delta {
+                Change::Less(_) => Tone::Good,
+                Change::More(_) => Tone::Bad,
+                Change::Same => Tone::Plain,
+            };
+            row.push(cell("→", Tone::Dim));
+            if query.fails_under_best {
+                row.push(cell("failed", Tone::Bad));
+                row.push(cell("counts as the whole table", Tone::Bad));
+            } else {
+                row.push(cell(pct(query.best_rows as f64 / total), tone));
+                row.push(delta.cell());
+            }
+        }
+        if a.hints.iter().any(|h| h.query == query.label) {
+            row.push(cell("projection candidate", Tone::Today));
+        }
+        rows.push(row);
+    }
+    out.push('\n');
+    out.push_str(&style.paint(Tone::Bold, "queries"));
+    out.push_str(&style.paint(Tone::Dim, "  share of the table's rows each one reads"));
+    out.push('\n');
+    // The label and the filter, then whatever follows the last column of numbers.
+    out.push_str(&render_table(
+        &rows,
+        &[0, 1, numbers, numbers + 1],
+        "  ",
+        style,
+    ));
+}
+
+fn ranking(out: &mut String, outcome: &Outcome, a: &Analysis, top: usize, style: Style) {
+    let total = outcome.total_rows as f64;
+    let listed: Vec<usize> = a.order.iter().copied().filter(|&t| a.listed[t]).collect();
+    // The top of the list, then the current ordering and the keyless table wherever they rank.
+    let mut shown: Vec<usize> = (0..listed.len().min(top.max(1))).collect();
+    for extra in [Some(a.current), a.no_key].into_iter().flatten() {
+        if let Some(rank) = listed.iter().position(|&t| t == extra) {
+            if !shown.contains(&rank) {
+                shown.push(rank);
+            }
+        }
+    }
+    shown.sort_unstable();
+
+    let per_query = outcome.queries.len() <= QUERY_COLUMNS_UP_TO;
+    let mut header = vec![
+        cell("#", Tone::Dim),
+        cell("ORDER BY", Tone::Dim),
+        cell("read", Tone::Dim),
+        plain(""),
+        cell("on disk", Tone::Dim),
+    ];
+    if per_query {
+        header.extend(outcome.queries.iter().map(|q| cell(&q.label, Tone::Dim)));
+    }
+    let mut rows = vec![header];
+    let mut previous: Option<usize> = None;
+    for rank in shown {
+        if previous.is_some_and(|p| rank > p + 1) {
+            rows.push(vec![plain(""), cell("…", Tone::Dim)]);
+        }
+        previous = Some(rank);
+        let index = listed[rank];
+        let trial = &outcome.trials[index];
+        let (key_tone, share_tone, bar_tone, mark) = if index == a.current {
+            (Tone::Today, Tone::Today, Tone::Today, "← today")
+        } else if index == a.best {
+            (Tone::Bold, Tone::Best, Tone::Good, "")
+        } else if Some(index) == a.no_key {
+            (Tone::Dim, Tone::Plain, Tone::Dim, "← no key")
+        } else {
+            (Tone::Plain, Tone::Plain, Tone::Dim, "")
+        };
+        let mut row = vec![
+            cell((rank + 1).to_string(), Tone::Dim),
+            cell(render_key(&trial.key), key_tone),
+            cell(pct(a.scores[index]), share_tone),
+            cell(bar(a.scores[index], 12), bar_tone),
+            plain(human_bytes(trial.bytes_on_disk)),
+        ];
+        if per_query {
+            for (metric, query) in trial.queries.iter().zip(&a.queries) {
+                row.push(match metric.error {
+                    Some(_) => cell("failed", Tone::Bad),
+                    None if index == a.current => plain(pct(metric.read_rows as f64 / total)),
+                    None => cell(
+                        pct(metric.read_rows as f64 / total),
+                        against_today(metric.read_rows, query.current_rows),
+                    ),
+                });
+            }
+        }
+        if !mark.is_empty() {
+            row.push(cell(mark, key_tone));
+        }
+        rows.push(row);
+    }
+    out.push('\n');
+    out.push_str(&style.paint(Tone::Bold, "ranking"));
+    out.push_str(&style.paint(
+        Tone::Dim,
+        "  read: share of the table's rows the queries read, averaged by weight",
+    ));
+    out.push('\n');
+    let mark_column = rows[0].len();
+    out.push_str(&render_table(&rows, &[1, 3, mark_column], "  ", style));
+    let hidden = a.order.len() - listed.len();
+    if hidden > 0 {
+        out.push_str(&style.paint(
+            Tone::Dim,
+            &if hidden == 1 {
+                "  not listed: 1 ordering that reads no less than a shorter ordering it extends"
+                    .to_string()
+            } else {
+                format!(
+                    "  not listed: {} orderings that read no less than a shorter ordering they extend",
+                    hidden
+                )
+            },
+        ));
+        out.push('\n');
+    }
+}
+
+fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
+    let improved = a.best != a.current;
+    if !improved && a.hints.is_empty() {
+        return;
+    }
+    let best = &outcome.trials[a.best];
+    out.push('\n');
+    out.push_str(&style.paint(Tone::Bold, "next"));
+    out.push('\n');
+    let target = if improved {
+        prose(
+            out,
+            "Build the table again under the best ordering, next to the one you have, and run the queries against it:",
+        );
+        sql_block(out, &copy_sql(&outcome.table, &best.key), style);
+        copy_name(&outcome.table)
+    } else {
+        table_name(&outcome.table)
+    };
+
+    // On an engine that merges rows by their key a projection needs more thought than two
+    // statements, so for those the finding is stated and the statements are left out.
+    let statements = !outcome.table.fixed_key_set();
+    for hint in &a.hints {
+        let finding = format!(
+            "{} reads {} of the table under {}, and {} of a table sorted by {}.",
+            hint.query,
+            pct(hint.read_share_under_best),
+            render_key(&best.key),
+            pct(hint.read_share_under_better),
+            render_key(&hint.better_order_by)
+        );
+        if statements {
+            prose(
+                out,
+                &format!(
+                    "{} A projection keeps the rows a second time in that order, inside the table:",
+                    finding
+                ),
+            );
+            sql_block(out, &projection_sql(&target, &hint.better_order_by), style);
+        } else {
+            prose(out, &finding);
+        }
+    }
+    if let (Some(share), true) = (a.with_projections, statements) {
+        let extra: u64 = a.hints.iter().map(|h| h.better_bytes_on_disk).sum();
+        let (it, projection) = if a.hints.len() == 1 {
+            ("it", "the projection")
+        } else {
+            ("them", "the projections")
+        };
+        prose(
+            out,
+            &format!(
+                "With {} the queries would read about {} of the table on average. That figure is put together from separate trials: chordin did not build {}. Expect it to add about what a table in that order takes, {} for these rows.",
+                it,
+                pct(share),
+                projection,
+                human_bytes(extra)
+            ),
+        );
+    }
+    // A block of statements ends with an empty line; the section does not.
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(texts: &[&str]) -> Vec<Cell> {
+        texts.iter().map(|t| plain(*t)).collect()
+    }
+
+    #[test]
+    fn table_alignment() {
+        let rows = vec![
+            cells(&["#", "ORDER BY", "read"]),
+            cells(&["1", "(a)", "3.1%"]),
+            cells(&["12", "(a, b)", "42%"]),
+        ];
+        let plain_style = Style { color: false };
+        assert_eq!(
+            render_table(&rows, &[1], "", plain_style),
+            " #  ORDER BY  read\n 1  (a)       3.1%\n12  (a, b)     42%\n"
+        );
+        // Color changes no width: without the escape sequences the table is the same.
+        let mut colored = rows;
+        colored[1][2].tone = Tone::Good;
+        let text = render_table(&colored, &[1], "", Style { color: true });
+        assert!(text.contains("\x1b[32m3.1%\x1b[0m"), "{:?}", text);
+        assert_eq!(
+            text.replace("\x1b[32m", "").replace("\x1b[0m", ""),
+            " #  ORDER BY  read\n 1  (a)       3.1%\n12  (a, b)     42%\n"
+        );
+    }
+
+    #[test]
+    fn bars() {
+        assert_eq!(bar(1.0, 4), "████");
+        assert_eq!(bar(0.5, 4), "██");
+        assert_eq!(bar(0.53125, 4), "██▏");
+        assert_eq!(bar(0.0001, 4), "▏");
+        assert_eq!(bar(0.0, 4), "");
+        assert_eq!(bar(1.03, 4), "████");
+    }
+
+    #[test]
+    fn changes() {
+        assert_eq!(change(1000, 130).cell().text, "7.7× less");
+        assert_eq!(change(50, 63_000).cell().text, "1,260× more");
+        assert_eq!(change(1000, 990).cell().text, "same");
+        assert_eq!(change(1000, 0).cell().text, "reads nothing");
+        assert_eq!(change(0, 0).cell().text, "same");
+    }
+
+    #[test]
+    fn report_says_what_changes_and_what_it_costs() {
+        let outcome = crate::report::tests::outcome(
+            &[
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT count() FROM d.t WHERE c = 1",
+                "SELECT count() FROM d.t WHERE a = 1",
+            ],
+            &[
+                (&["a"], &[1000, 1000, 10], 10),
+                (&[], &[1000, 1000, 1000], 12),
+                (&["b"], &[20, 1000, 1000], 11),
+                (&["b", "c"], &[20, 200, 1000], 13),
+                (&["b", "c", "a"], &[20, 200, 1000], 13),
+            ],
+        );
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(!text.contains('\x1b'), "{}", text);
+        for expected in [
+            "today  ORDER BY (a)     67%  █████████████████████▌",
+            "best   ORDER BY (b, c)  41%  █████████████",
+            "The queries read 1.6× less of the table: 41% on average instead of 67%.",
+            "Of the 3 queries: 2 read less, 1 reads more (q3).",
+            "On disk these rows take 10 B today and 13 B under the best ordering (+30%).",
+            "q1  WHERE b = 1   100%  →  2.0%  50× less",
+            "q3  WHERE a = 1   1.0%  →  100%  100× more  projection candidate",
+            "← today",
+            "← no key",
+            "2  (a)        67%  ████████         10 B  100%  100%  1.0%  ← today",
+            "not listed: 1 ordering that reads",
+            "CREATE TABLE d.t_chordin AS d.t",
+            "ALTER TABLE d.t_chordin ADD PROJECTION by_a (SELECT * ORDER BY a);",
+            "With it the queries would read about 7.7% of the table on average.",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing {:?} in:\n{}",
+                expected,
+                text
+            );
+        }
+        assert!(!text.contains("(b, c, a)"), "{}", text);
+
+        let colored = render(&outcome, 10, Style { color: true }).unwrap();
+        assert!(
+            colored.contains("\x1b[1;32m1.6× less\x1b[0m"),
+            "{}",
+            colored
+        );
+    }
+
+    #[test]
+    fn report_for_a_table_that_is_fine_as_it_is() {
+        let outcome = crate::report::tests::outcome(
+            &["SELECT count() FROM d.t WHERE a = 1"],
+            &[
+                (&["a"], &[10], 10),
+                (&[], &[1000], 12),
+                (&["b"], &[1000], 11),
+            ],
+        );
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(
+            text.contains("None of the other 2 orderings reads less"),
+            "{}",
+            text
+        );
+        assert!(!text.contains("best "), "{}", text);
+        assert!(!text.contains("\nnext\n"), "{}", text);
+    }
+
+    #[test]
+    fn wrapping() {
+        assert_eq!(wrap("one two three four", 9), ["one two", "three", "four"]);
+        assert_eq!(shorten("WHERE a = 1 AND b = 2", 12), "WHERE a = 1…");
+    }
+}

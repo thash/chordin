@@ -1,0 +1,582 @@
+//! Text-level helpers for ClickHouse SQL.
+//!
+//! chordin has no SQL parser on purpose. Whatever needs a real understanding of a statement
+//! (column types, key expressions, whether a query is valid) is asked of clickhouse-local.
+//! The helpers here only need to know where string literals, quoted identifiers and comments
+//! are, so that a `;` or a keyword inside them is not mistaken for SQL.
+
+use anyhow::{anyhow, bail, Result};
+
+/// Marks each byte of `sql` that is plain SQL: not inside a string literal, a quoted
+/// identifier or a comment. The quote characters themselves are not plain SQL.
+pub fn code_mask(sql: &str) -> Vec<bool> {
+    let b = sql.as_bytes();
+    let mut mask = vec![false; b.len()];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && i + 1 < b.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == q {
+                        if i + 1 < b.len() && b[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            _ => {
+                mask[i] = true;
+                i += 1;
+            }
+        }
+    }
+    mask
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Splits a script on semicolons that are plain SQL. Statements keep their leading comments;
+/// pieces with nothing but whitespace and comments are dropped.
+pub fn split_statements(script: &str) -> Vec<String> {
+    let mask = code_mask(script);
+    let b = script.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 0..b.len() {
+        if mask[i] && b[i] == b';' {
+            push_statement(&mut out, &script[start..i]);
+            start = i + 1;
+        }
+    }
+    push_statement(&mut out, &script[start..]);
+    out
+}
+
+fn push_statement(out: &mut Vec<String>, piece: &str) {
+    if leading_code_offset(piece) < piece.len() {
+        out.push(piece.trim().to_string());
+    }
+}
+
+/// Offset of the first byte that is neither whitespace nor part of a leading comment.
+/// Equal to `stmt.len()` when there is no such byte.
+pub fn leading_code_offset(stmt: &str) -> usize {
+    let mask = code_mask(stmt);
+    let b = stmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if !mask[i] && (b[i] == b'-' || b[i] == b'/') {
+            // inside a comment: skip to the next plain byte
+            while i < b.len() && !mask[i] {
+                i += 1;
+            }
+        } else {
+            return i;
+        }
+    }
+    b.len()
+}
+
+/// True when the statement, after its leading comments, starts with `keyword`.
+pub fn starts_with_keyword(stmt: &str, keyword: &str) -> bool {
+    let code = &stmt.as_bytes()[leading_code_offset(stmt)..];
+    let k = keyword.as_bytes();
+    code.len() >= k.len()
+        && code[..k.len()].eq_ignore_ascii_case(k)
+        && (code.len() == k.len() || !is_word_byte(code[k.len()]))
+}
+
+/// Position of `keyword` where it is plain SQL and outside every bracket.
+pub fn find_keyword(sql: &str, keyword: &str) -> Option<usize> {
+    let mask = code_mask(sql);
+    find_keyword_masked(sql, &mask, keyword)
+}
+
+fn find_keyword_masked(sql: &str, mask: &[bool], keyword: &str) -> Option<usize> {
+    let b = sql.as_bytes();
+    let k = keyword.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        if !mask[i] {
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0
+            && i + k.len() <= b.len()
+            && b[i..i + k.len()].eq_ignore_ascii_case(k)
+            && mask[i..i + k.len()].iter().all(|m| *m)
+            && (i == 0 || !is_word_byte(b[i - 1]))
+            && (i + k.len() == b.len() || !is_word_byte(b[i + k.len()]))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn matching_paren(b: &[u8], mask: &[bool], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for i in open..b.len() {
+        if !mask[i] {
+            continue;
+        }
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits on `sep` where it is plain SQL and outside every bracket. Pieces are trimmed.
+pub fn split_top_level(s: &str, sep: u8) -> Vec<String> {
+    let mask = code_mask(s);
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for i in 0..b.len() {
+        if !mask[i] {
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(s[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = s[start..].trim();
+    if !last.is_empty() || !out.is_empty() {
+        out.push(last.to_string());
+    }
+    out
+}
+
+/// Turns a key as `system.tables` prints it (`a, toDate(b)`, `(a, b)`, `a`, `tuple()`)
+/// into its list of expressions.
+pub fn parse_key_list(expr: &str) -> Vec<String> {
+    let mut e = expr.trim();
+    let compact: String = e.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() || compact.eq_ignore_ascii_case("tuple()") {
+        return Vec::new();
+    }
+    let mask = code_mask(e);
+    if e.starts_with('(') && matching_paren(e.as_bytes(), &mask, 0) == Some(e.len() - 1) {
+        e = e[1..e.len() - 1].trim();
+    }
+    split_top_level(e, b',')
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The `ENGINE = Name(args)` part of a CREATE TABLE statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineClause {
+    /// Byte range of the whole clause in the statement.
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+pub fn find_engine(ddl: &str) -> Option<EngineClause> {
+    let mask = code_mask(ddl);
+    let b = ddl.as_bytes();
+    let start = find_keyword_masked(ddl, &mask, "ENGINE")?;
+    let mut i = skip_ws(b, start + "ENGINE".len());
+    if i < b.len() && b[i] == b'=' {
+        i = skip_ws(b, i + 1);
+    }
+    let name_start = i;
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    let name = ddl[name_start..i].to_string();
+    let mut end = i;
+    let mut args = Vec::new();
+    let open = skip_ws(b, i);
+    if open < b.len() && b[open] == b'(' {
+        let close = matching_paren(b, &mask, open)?;
+        args = split_top_level(&ddl[open + 1..close], b',')
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect();
+        end = close + 1;
+    }
+    Some(EngineClause {
+        start,
+        end,
+        name,
+        args,
+    })
+}
+
+/// Maps a Cloud or replicated engine to the plain engine clickhouse-local can create.
+/// `SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', ver)`
+/// becomes `ReplacingMergeTree` with the argument `ver`.
+pub fn localize_engine(name: &str, args: &[String]) -> (String, Vec<String>) {
+    for prefix in ["Shared", "Replicated"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if rest.ends_with("MergeTree") {
+                // SHOW CREATE TABLE prints the Keeper path and the replica name first.
+                let coordinates =
+                    args.len() >= 2 && args[0].starts_with('\'') && args[1].starts_with('\'');
+                let skip = if coordinates { 2 } else { 0 };
+                return (rest.to_string(), args[skip..].to_vec());
+            }
+        }
+    }
+    (name.to_string(), args.to_vec())
+}
+
+pub fn render_engine(name: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}({})", name, args.join(", "))
+    }
+}
+
+/// Rewrites the ENGINE clause of a CREATE TABLE statement so that it can be created locally.
+pub fn rewrite_engine(ddl: &str) -> Result<String> {
+    let clause = find_engine(ddl)
+        .ok_or_else(|| anyhow!("no ENGINE clause found in the CREATE TABLE statement"))?;
+    let (name, args) = localize_engine(&clause.name, &clause.args);
+    if !name.ends_with("MergeTree") {
+        bail!(
+            "engine {} is not in the MergeTree family, so it has no ORDER BY to tune",
+            clause.name
+        );
+    }
+    Ok(format!(
+        "{}ENGINE = {}{}",
+        &ddl[..clause.start],
+        render_engine(&name, &args),
+        &ddl[clause.end..]
+    ))
+}
+
+fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if i >= b.len() {
+        return None;
+    }
+    if b[i] == b'`' || b[i] == b'"' {
+        let q = b[i];
+        let mut j = i + 1;
+        let mut out = Vec::new();
+        while j < b.len() {
+            if b[j] == b'\\' && j + 1 < b.len() {
+                out.push(b[j + 1]);
+                j += 2;
+                continue;
+            }
+            if b[j] == q {
+                return Some((String::from_utf8_lossy(&out).into_owned(), j + 1));
+            }
+            out.push(b[j]);
+            j += 1;
+        }
+        None
+    } else {
+        let mut j = i;
+        while j < b.len() && is_word_byte(b[j]) {
+            j += 1;
+        }
+        if j == i {
+            None
+        } else {
+            Some((s[i..j].to_string(), j))
+        }
+    }
+}
+
+/// `(database, table)` of a CREATE TABLE statement, or None for any other statement.
+pub fn parse_table_name(stmt: &str) -> Option<(Option<String>, String)> {
+    let b = stmt.as_bytes();
+    let mut i = leading_code_offset(stmt);
+    let mut saw_create = false;
+    let mut saw_table = false;
+    loop {
+        i = skip_ws(b, i);
+        let start = i;
+        while i < b.len() && is_word_byte(b[i]) {
+            i += 1;
+        }
+        let word = stmt[start..i].to_ascii_uppercase();
+        match word.as_str() {
+            "CREATE" if !saw_create => saw_create = true,
+            "TABLE" if saw_create && !saw_table => saw_table = true,
+            "OR" | "REPLACE" | "TEMPORARY" if saw_create && !saw_table => {}
+            "IF" | "NOT" | "EXISTS" if saw_table => {}
+            _ => {
+                i = start;
+                break;
+            }
+        }
+    }
+    if !saw_table {
+        return None;
+    }
+    let (first, next) = read_ident(stmt, i)?;
+    let dot = skip_ws(b, next);
+    if dot < b.len() && b[dot] == b'.' {
+        let (second, _) = read_ident(stmt, skip_ws(b, dot + 1))?;
+        Some((Some(first), second))
+    } else {
+        Some((None, first))
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// True when `ident` appears in `sql` as an identifier (bare or quoted), not inside a string
+/// literal or a comment. A cheap stand-in for "the query uses this column".
+pub fn mentions(sql: &str, ident: &str) -> bool {
+    let mask = code_mask(sql);
+    let b = sql.as_bytes();
+    let k = ident.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = find_bytes(b, k, from) {
+        let end = pos + k.len();
+        let bare = mask[pos]
+            && (pos == 0 || !is_word_byte(b[pos - 1]))
+            && (end == b.len() || !is_word_byte(b[end]));
+        let quoted = pos > 0
+            && end < b.len()
+            && (b[pos - 1] == b'`' || b[pos - 1] == b'"')
+            && b[end] == b[pos - 1];
+        if bare || quoted {
+            return true;
+        }
+        from = pos + 1;
+    }
+    false
+}
+
+/// The filter of the outermost query (`WHERE ...` or `PREWHERE ...` up to the next clause)
+/// on one line, for showing a query in a table. None when the query has no such clause.
+pub fn filter_clause(sql: &str) -> Option<String> {
+    let mask = code_mask(sql);
+    let start = ["PREWHERE", "WHERE"]
+        .iter()
+        .filter_map(|k| find_keyword_masked(sql, &mask, k))
+        .min()?;
+    let (rest, rest_mask) = (&sql[start..], &mask[start..]);
+    const NEXT_CLAUSE: [&str; 11] = [
+        "GROUP",
+        "ORDER",
+        "LIMIT",
+        "HAVING",
+        "QUALIFY",
+        "WINDOW",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "SETTINGS",
+        "FORMAT",
+    ];
+    let end = NEXT_CLAUSE
+        .iter()
+        .filter_map(|k| find_keyword_masked(rest, rest_mask, k))
+        .min()
+        .unwrap_or(rest.len());
+    Some(rest[..end].split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
+/// The identifier as a person would type it: bare when that is valid, quoted otherwise.
+pub fn display_ident(name: &str) -> String {
+    let bare =
+        !name.is_empty() && !name.as_bytes()[0].is_ascii_digit() && name.bytes().all(is_word_byte);
+    if bare {
+        name.to_string()
+    } else {
+        quote_ident(name)
+    }
+}
+
+pub fn quote_str(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_on_plain_semicolons_only() {
+        let script =
+            "SELECT ';' AS a; -- note; still a comment\nSELECT 2 /* ; */;\n\n-- trailing\n";
+        let parts = split_statements(script);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], "SELECT ';' AS a");
+        assert!(parts[1].ends_with("SELECT 2 /* ; */"));
+    }
+
+    #[test]
+    fn leading_comments_are_skipped() {
+        let stmt = "-- weight: 3\n/* why */ SELECT 1";
+        assert_eq!(&stmt[leading_code_offset(stmt)..], "SELECT 1");
+        assert!(starts_with_keyword(stmt, "select"));
+        assert!(!starts_with_keyword("SELECTED 1", "SELECT"));
+    }
+
+    #[test]
+    fn key_lists() {
+        assert_eq!(
+            parse_key_list("a, toStartOfMonth(c), b"),
+            ["a", "toStartOfMonth(c)", "b"]
+        );
+        assert_eq!(parse_key_list("(a, b)"), ["a", "b"]);
+        assert_eq!(parse_key_list("(a)"), ["a"]);
+        assert_eq!(parse_key_list("x"), ["x"]);
+        assert_eq!(parse_key_list("(a + b) * 2, c"), ["(a + b) * 2", "c"]);
+        assert!(parse_key_list("tuple()").is_empty());
+        assert!(parse_key_list("").is_empty());
+    }
+
+    #[test]
+    fn cloud_engine_becomes_local() {
+        let ddl = "CREATE TABLE d.t (`engine` String, v UInt8) ENGINE = SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', v) ORDER BY engine";
+        let local = rewrite_engine(ddl).unwrap();
+        assert_eq!(
+            local,
+            "CREATE TABLE d.t (`engine` String, v UInt8) ENGINE = ReplacingMergeTree(v) ORDER BY engine"
+        );
+        let plain = "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a";
+        assert_eq!(rewrite_engine(plain).unwrap(), plain);
+        let shared = "CREATE TABLE t (a UInt8) ENGINE=SharedMergeTree ORDER BY a";
+        assert_eq!(
+            rewrite_engine(shared).unwrap(),
+            "CREATE TABLE t (a UInt8) ENGINE = MergeTree ORDER BY a"
+        );
+        assert!(rewrite_engine("CREATE TABLE t (a UInt8) ENGINE = Log").is_err());
+    }
+
+    #[test]
+    fn engine_of_engine_full() {
+        let clause =
+            find_engine("ENGINE = ReplacingMergeTree(ver) PARTITION BY toYear(c) ORDER BY (b, a)")
+                .unwrap();
+        assert_eq!(clause.name, "ReplacingMergeTree");
+        assert_eq!(clause.args, ["ver"]);
+    }
+
+    #[test]
+    fn table_names() {
+        assert_eq!(
+            parse_table_name("CREATE TABLE uk.uk_price_paid\n(price UInt32)"),
+            Some((Some("uk".to_string()), "uk_price_paid".to_string()))
+        );
+        assert_eq!(
+            parse_table_name("-- c\ncreate table if not exists `my db`.`t-1` (a UInt8)"),
+            Some((Some("my db".to_string()), "t-1".to_string()))
+        );
+        assert_eq!(
+            parse_table_name("CREATE OR REPLACE TABLE t (a UInt8)"),
+            Some((None, "t".to_string()))
+        );
+        assert_eq!(parse_table_name("CREATE DATABASE IF NOT EXISTS uk"), None);
+        assert_eq!(parse_table_name("INSERT INTO uk.t SELECT 1"), None);
+        assert_eq!(
+            parse_table_name("CREATE MATERIALIZED VIEW v AS SELECT 1"),
+            None
+        );
+    }
+
+    #[test]
+    fn column_mentions() {
+        let q = "SELECT town, count() FROM t WHERE `date` >= '2023-01-01' AND note = 'county' -- district";
+        assert!(mentions(q, "town"));
+        assert!(mentions(q, "date"));
+        assert!(!mentions(q, "county"));
+        assert!(!mentions(q, "district"));
+        assert!(!mentions(q, "tow"));
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_ident("a`b"), "`a\\`b`");
+        assert_eq!(quote_str("it's"), "'it\\'s'");
+        assert_eq!(display_ident("uk_price_paid"), "uk_price_paid");
+        assert_eq!(display_ident("t-1"), "`t-1`");
+        assert_eq!(display_ident("1st"), "`1st`");
+    }
+
+    #[test]
+    fn filters() {
+        assert_eq!(
+            filter_clause(
+                "SELECT town, count() FROM t\nWHERE date >= '2023-01-01'\n  AND note = 'GROUP BY'\nGROUP BY town ORDER BY 2 LIMIT 5"
+            )
+            .as_deref(),
+            Some("WHERE date >= '2023-01-01' AND note = 'GROUP BY'")
+        );
+        // The WHERE of a subquery is not the filter of the query.
+        assert_eq!(
+            filter_clause("SELECT * FROM (SELECT * FROM t WHERE a = 1) WHERE b IN (SELECT b FROM u ORDER BY b)")
+                .as_deref(),
+            Some("WHERE b IN (SELECT b FROM u ORDER BY b)")
+        );
+        assert_eq!(filter_clause("SELECT count() FROM t"), None);
+    }
+}

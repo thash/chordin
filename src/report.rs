@@ -1,0 +1,605 @@
+//! Ranking the trials and working out what there is to say about them. The human report
+//! (`text`) and the record (`record`) both print what [`analyze`] returns.
+
+use std::cmp::Ordering;
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+
+use crate::run::Outcome;
+use crate::schema::{render_key, Table};
+use crate::sql;
+use crate::trial::Trial;
+use crate::workload::{first_line, Query};
+
+/// Share of the table the workload reads under this ordering: rows read per query, weighted,
+/// over the rows of the table. 0.03 means the average query reads 3% of the table.
+pub fn score(trial: &Trial, queries: &[Query], total_rows: u64) -> f64 {
+    let weights: f64 = queries.iter().map(|q| q.weight).sum();
+    if weights <= 0.0 || total_rows == 0 {
+        return 0.0;
+    }
+    let read: f64 = trial
+        .queries
+        .iter()
+        .zip(queries)
+        .map(|(metric, query)| query.weight * metric.charged_rows(total_rows) as f64)
+        .sum();
+    read / (weights * total_rows as f64)
+}
+
+pub fn scores(outcome: &Outcome) -> Vec<f64> {
+    outcome
+        .trials
+        .iter()
+        .map(|t| score(t, &outcome.queries, outcome.total_rows))
+        .collect()
+}
+
+/// The share as the report prints it, in percent, with its number of decimals: whole
+/// percents from 10% up, one decimal from 1%, two below.
+fn printed(share: f64) -> (f64, usize) {
+    let p = share * 100.0;
+    let tenths = (p * 10.0).round() / 10.0;
+    let hundredths = (p * 100.0).round() / 100.0;
+    // The number of decimals follows the rounded value, so that 9.97 prints as 10% and
+    // not as 10.0%.
+    if tenths >= 10.0 {
+        (p.round(), 0)
+    } else if hundredths >= 1.0 {
+        (tenths, 1)
+    } else {
+        (hundredths, 2)
+    }
+}
+
+/// Trial indexes from best to worst. Orderings whose share prints the same are a tie: the
+/// shorter key goes first, then the smaller table on disk.
+pub fn ranking(outcome: &Outcome) -> Vec<usize> {
+    let scores = scores(outcome);
+    let mut order: Vec<usize> = (0..outcome.trials.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (left, right) = (&outcome.trials[a], &outcome.trials[b]);
+        printed(scores[a])
+            .0
+            .partial_cmp(&printed(scores[b]).0)
+            .unwrap_or(Ordering::Equal)
+            .then(left.key.len().cmp(&right.key.len()))
+            .then(left.bytes_on_disk.cmp(&right.bytes_on_disk))
+            .then(scores[a].partial_cmp(&scores[b]).unwrap_or(Ordering::Equal))
+    });
+    order
+}
+
+/// True when a shorter ordering that this one extends reads no more, as printed: the extra
+/// key columns bought nothing.
+fn adds_nothing(outcome: &Outcome, scores: &[f64], index: usize) -> bool {
+    let key = &outcome.trials[index].key;
+    outcome.trials.iter().enumerate().any(|(other, trial)| {
+        trial.key.len() < key.len()
+            && key.starts_with(&trial.key)
+            && printed(scores[other]).0 <= printed(scores[index]).0
+    })
+}
+
+/// A query the best ordering leaves expensive although another ordering serves it well:
+/// the place where a projection could help.
+#[derive(Debug, Clone, Serialize)]
+pub struct Hint {
+    pub query: String,
+    pub read_share_under_best: f64,
+    pub better_order_by: Vec<String>,
+    pub read_share_under_better: f64,
+    /// Size of the trial table sorted by `better_order_by`: about what a projection in
+    /// that order adds to the table.
+    pub better_bytes_on_disk: u64,
+}
+
+/// A query qualifies when the best ordering still reads at least this share of the table...
+const EXPENSIVE_FROM: f64 = 0.5;
+/// ...and some other ordering reads at most this fraction of that.
+const MUCH_BETTER: f64 = 0.25;
+/// An ordering reading up to this multiple of the least read counts as just as good.
+const CLOSE_TO_LEAST: f64 = 1.1;
+
+pub fn hints(outcome: &Outcome, order: &[usize]) -> Vec<Hint> {
+    let Some(&best) = order.first() else {
+        return Vec::new();
+    };
+    let total = outcome.total_rows as f64;
+    let mut out = Vec::new();
+    for (i, query) in outcome.queries.iter().enumerate() {
+        let read = |t: usize| outcome.trials[t].queries[i].charged_rows(outcome.total_rows);
+        let under_best = read(best) as f64 / total;
+        if under_best < EXPENSIVE_FROM {
+            continue;
+        }
+        let Some(least) = order.iter().map(|&t| read(t)).min() else {
+            continue;
+        };
+        // The shortest key that comes close to the least any ordering reads for this query;
+        // among keys of the same length, the one that ranks better overall.
+        let close = least as f64 * CLOSE_TO_LEAST;
+        let alone = order
+            .iter()
+            .copied()
+            .filter(|&t| (read(t) as f64) <= close)
+            .min_by_key(|&t| outcome.trials[t].key.len());
+        let Some(alone) = alone else { continue };
+        let under_alone = read(alone) as f64 / total;
+        if under_alone <= under_best * MUCH_BETTER {
+            out.push(Hint {
+                query: query.label.clone(),
+                read_share_under_best: under_best,
+                better_order_by: outcome.trials[alone].key.clone(),
+                read_share_under_better: under_alone,
+                better_bytes_on_disk: outcome.trials[alone].bytes_on_disk,
+            });
+        }
+    }
+    out
+}
+
+/// 0.0312 -> "3.1%".
+pub fn pct(share: f64) -> String {
+    let (value, decimals) = printed(share);
+    if value == 0.0 {
+        let text = if share > 0.0 { "<0.01%" } else { "0%" };
+        return text.to_string();
+    }
+    format!("{:.*}%", decimals, value)
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} B", bytes)
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+pub fn human_seconds(seconds: f64) -> String {
+    if seconds >= 60.0 {
+        format!(
+            "{}m{:02}s",
+            (seconds / 60.0) as u64,
+            (seconds % 60.0) as u64
+        )
+    } else {
+        format!("{:.1}s", seconds)
+    }
+}
+
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// One query, today and under the best ordering.
+#[derive(Debug, Clone)]
+pub struct QueryChange {
+    pub label: String,
+    /// The query's WHERE clause, or its first line when it has none.
+    pub filter: String,
+    pub weight: f64,
+    /// Rows read under the ordering the table has today.
+    pub current_rows: u64,
+    /// Rows read under the best ordering (the whole table when the query fails there).
+    pub best_rows: u64,
+    pub fails_under_best: bool,
+    /// The least any ordering reads for this query, and the first ordering that does.
+    pub least_rows: u64,
+    pub least_order_by: Vec<String>,
+}
+
+/// Everything the reports say about a run, worked out once.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    /// Trial indexes from best to worst.
+    pub order: Vec<usize>,
+    /// Read share per trial, by trial index.
+    pub scores: Vec<f64>,
+    /// By trial index: false for an ordering that reads no less than a shorter one it
+    /// extends. The current ordering and the keyless table are always listed.
+    pub listed: Vec<bool>,
+    pub best: usize,
+    pub current: usize,
+    pub no_key: Option<usize>,
+    pub queries: Vec<QueryChange>,
+    pub hints: Vec<Hint>,
+    /// The read share under the best ordering if every query with a projection candidate
+    /// read what it reads under that candidate's ordering. Put together from separate
+    /// trials: no table with the projections was built.
+    pub with_projections: Option<f64>,
+}
+
+impl Analysis {
+    /// Position among the listed orderings, from 1: the number the report for people
+    /// prints. None for an ordering that is not listed.
+    pub fn rank(&self, trial: usize) -> Option<usize> {
+        self.order
+            .iter()
+            .filter(|&&t| self.listed[t])
+            .position(|&t| t == trial)
+            .map(|at| at + 1)
+    }
+}
+
+pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
+    let order = ranking(outcome);
+    let best = *order
+        .first()
+        .ok_or_else(|| anyhow!("no ordering was tried"))?;
+    let current = outcome
+        .trials
+        .iter()
+        .position(|t| t.key == outcome.current)
+        .ok_or_else(|| {
+            anyhow!(
+                "no trial for the current ORDER BY {}",
+                render_key(&outcome.current)
+            )
+        })?;
+    let no_key = outcome.trials.iter().position(|t| t.key.is_empty());
+    let scores = scores(outcome);
+    let listed = (0..outcome.trials.len())
+        .map(|t| t == current || Some(t) == no_key || !adds_nothing(outcome, &scores, t))
+        .collect();
+
+    let total = outcome.total_rows;
+    let queries: Vec<QueryChange> = outcome
+        .queries
+        .iter()
+        .enumerate()
+        .map(|(i, query)| {
+            let read = |t: usize| outcome.trials[t].queries[i].charged_rows(total);
+            let least = order
+                .iter()
+                .copied()
+                .min_by_key(|&t| read(t))
+                .unwrap_or(best);
+            QueryChange {
+                label: query.label.clone(),
+                filter: sql::filter_clause(&query.sql).unwrap_or_else(|| first_line(&query.sql)),
+                weight: query.weight,
+                current_rows: read(current),
+                best_rows: read(best),
+                fails_under_best: outcome.trials[best].queries[i].error.is_some(),
+                least_rows: read(least),
+                least_order_by: outcome.trials[least].key.clone(),
+            }
+        })
+        .collect();
+
+    let hints = hints(outcome, &order);
+    let with_projections = (!hints.is_empty() && total > 0).then(|| {
+        let weights: f64 = queries.iter().map(|q| q.weight).sum();
+        let read: f64 = queries
+            .iter()
+            .map(|q| {
+                let share = hints
+                    .iter()
+                    .find(|h| h.query == q.label)
+                    .map(|h| h.read_share_under_better)
+                    .unwrap_or(q.best_rows as f64 / total as f64);
+                q.weight * share
+            })
+            .sum();
+        read / weights
+    });
+
+    Ok(Analysis {
+        order,
+        scores,
+        listed,
+        best,
+        current,
+        no_key,
+        queries,
+        hints,
+        with_projections,
+    })
+}
+
+/// How many times less (above 1) or more (below 1) `after` is than `before`. None when the
+/// two cannot be compared: nothing was read before, or nothing is read after.
+pub fn times_less(before: f64, after: f64) -> Option<f64> {
+    (before > 0.0 && after > 0.0).then(|| before / after)
+}
+
+/// 7.66 -> "7.7", 89.6 -> "90", 1260.4 -> "1,260".
+pub fn factor(times: f64) -> String {
+    if times < 9.95 {
+        format!("{:.1}", times)
+    } else {
+        thousands(times.round() as u64)
+    }
+}
+
+/// `db.table`, quoted only where it has to be.
+pub fn table_name(table: &Table) -> String {
+    format!(
+        "{}.{}",
+        sql::display_ident(&table.database),
+        sql::display_ident(&table.name)
+    )
+}
+
+/// `db.table_chordin`: the name the suggested statements give the rebuilt table.
+pub fn copy_name(table: &Table) -> String {
+    format!(
+        "{}.{}",
+        sql::display_ident(&table.database),
+        sql::display_ident(&format!("{}_chordin", table.name))
+    )
+}
+
+/// Statements that build the table again under another ORDER BY, next to the original.
+/// `CREATE TABLE ... AS` copies the columns; the engine clauses are written out, since an
+/// explicit ENGINE replaces all of them.
+pub fn copy_sql(table: &Table, key: &[String]) -> Vec<String> {
+    let source = table_name(table);
+    let target = copy_name(table);
+    let mut engine = format!(
+        "ENGINE = {}",
+        sql::render_engine(&table.engine, &table.engine_args)
+    );
+    if !table.partition_key.is_empty() {
+        engine.push_str(&format!(" PARTITION BY {}", table.partition_key));
+    }
+    engine.push_str(&format!(" ORDER BY {}", render_key(key)));
+    // system.tables prints index_granularity even when it is the default.
+    let settings: Vec<&str> = table
+        .settings
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| *s != "index_granularity = 8192")
+        .collect();
+    if !settings.is_empty() {
+        engine.push_str(&format!(" SETTINGS {}", settings.join(", ")));
+    }
+    vec![
+        format!("CREATE TABLE {} AS {}\n{};", target, source, engine),
+        format!("INSERT INTO {} SELECT * FROM {};", target, source),
+    ]
+}
+
+/// `by_postcode1` for `(postcode1)`, `by_toyyyymm_date_town` for `(toYYYYMM(date), town)`.
+pub fn projection_name(key: &[String]) -> String {
+    let mut name = String::from("by");
+    for expr in key {
+        name.push('_');
+        let mut word = String::new();
+        for c in expr.chars() {
+            if c.is_ascii_alphanumeric() {
+                word.push(c.to_ascii_lowercase());
+            } else if !word.ends_with('_') && !word.is_empty() {
+                word.push('_');
+            }
+        }
+        name.push_str(word.trim_end_matches('_'));
+    }
+    name
+}
+
+/// Statements that add a projection sorted by `key` to the table named `target`.
+pub fn projection_sql(target: &str, key: &[String]) -> Vec<String> {
+    let name = projection_name(key);
+    vec![
+        format!(
+            "ALTER TABLE {} ADD PROJECTION {} (SELECT * ORDER BY {});",
+            target,
+            name,
+            key.join(", ")
+        ),
+        format!("ALTER TABLE {} MATERIALIZE PROJECTION {};", target, name),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::run::RunInfo;
+    use crate::trial::QueryMetric;
+
+    #[test]
+    fn formats() {
+        assert_eq!(pct(1.0), "100%");
+        assert_eq!(pct(0.42), "42%");
+        assert_eq!(pct(0.0312), "3.1%");
+        assert_eq!(pct(0.0041), "0.41%");
+        assert_eq!(pct(0.00001), "<0.01%");
+        assert_eq!(pct(0.0), "0%");
+        assert_eq!(pct(0.0997), "10%");
+        assert_eq!(pct(0.00997), "1.0%");
+        assert_eq!(pct(1.0034), "100%");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(14_029_266), "13.4 MiB");
+        assert_eq!(thousands(3_412_345), "3,412,345");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(human_seconds(252.0), "4m12s");
+        assert_eq!(factor(7.66), "7.7");
+        assert_eq!(factor(9.97), "10");
+        assert_eq!(factor(1260.4), "1,260");
+        assert_eq!(times_less(83.0, 27.0).map(factor).as_deref(), Some("3.1"));
+        assert_eq!(times_less(0.0, 27.0), None);
+    }
+
+    /// A 1,000-row table `d.t` sorted by `a`. Each query is its SQL; each trial is
+    /// (key, rows read per query, bytes on disk).
+    pub(crate) fn outcome(queries: &[&str], trials: &[(&[&str], &[u64], u64)]) -> Outcome {
+        Outcome {
+            run: RunInfo {
+                chordin: "0.0.0".to_string(),
+                clickhouse: "ClickHouse local version 0".to_string(),
+                started_at: "2026-01-01T00:00:00Z".to_string(),
+                schema: "schema.sql".to_string(),
+                data: "sample.parquet".to_string(),
+                queries: "queries.sql".to_string(),
+                columns: Vec::new(),
+                depth: 3,
+                max_trials: 400,
+                runs: 1,
+                table_rows: None,
+                granule_rows: 8192,
+            },
+            table: Table {
+                database: "d".to_string(),
+                name: "t".to_string(),
+                engine: "MergeTree".to_string(),
+                engine_args: Vec::new(),
+                partition_key: String::new(),
+                sorting_key: vec!["a".to_string()],
+                settings: Vec::new(),
+                columns: Vec::new(),
+                notes: Vec::new(),
+            },
+            queries: queries
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| Query {
+                    label: format!("q{}", i + 1),
+                    sql: sql.to_string(),
+                    weight: 1.0,
+                })
+                .collect(),
+            trials: trials
+                .iter()
+                .map(|(key, read_rows, bytes_on_disk)| Trial {
+                    key: key.iter().map(|k| k.to_string()).collect(),
+                    queries: read_rows
+                        .iter()
+                        .map(|rows| QueryMetric {
+                            read_rows: *rows,
+                            read_bytes: rows * 8,
+                            marks: rows / 100,
+                            duration_ms: 1,
+                            error: None,
+                        })
+                        .collect(),
+                    rows: 1000,
+                    bytes_on_disk: *bytes_on_disk,
+                    parts: 1,
+                    seconds: 0.5,
+                })
+                .collect(),
+            current: vec!["a".to_string()],
+            total_rows: 1000,
+            notes: Vec::new(),
+            seconds: 2.0,
+            work_dir: None,
+        }
+    }
+
+    const ONE_QUERY: [&str; 1] = ["SELECT count() FROM d.t WHERE b = 1"];
+
+    #[test]
+    fn ties_as_printed_go_to_the_shorter_key_then_the_smaller_table() {
+        let outcome = outcome(
+            &ONE_QUERY,
+            &[
+                (&["a"], &[500], 10),
+                (&["a", "b"], &[499], 10),
+                (&["b"], &[500], 5),
+                (&[], &[1000], 10),
+                (&["b", "a"], &[100], 10),
+            ],
+        );
+        // (b, a) reads least. (b), (a) and (a, b) all print 50%: (b) is smaller on disk than
+        // (a), and (a, b) is longer than both.
+        assert_eq!(ranking(&outcome), [4, 2, 0, 1, 3]);
+
+        let a = analyze(&outcome).unwrap();
+        assert_eq!((a.best, a.current, a.no_key), (4, 0, Some(3)));
+        // (a, b) reads no less than (a), which it extends.
+        assert_eq!(a.listed, [true, false, true, true, true]);
+        assert_eq!((a.rank(4), a.rank(0), a.rank(1)), (Some(1), Some(3), None));
+        assert_eq!(a.queries[0].filter, "WHERE b = 1");
+        assert_eq!(
+            (a.queries[0].current_rows, a.queries[0].best_rows),
+            (500, 100)
+        );
+        // Under the best ordering the query reads 10%, so there is no projection candidate.
+        assert!(a.hints.is_empty());
+        assert_eq!(a.with_projections, None);
+    }
+
+    #[test]
+    fn a_query_the_best_ordering_leaves_behind_is_a_projection_candidate() {
+        let outcome = outcome(
+            &[
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT count() FROM d.t WHERE c = 1",
+                "SELECT count() FROM d.t WHERE a = 1",
+            ],
+            &[
+                (&["a"], &[1000, 1000, 10], 10),
+                (&[], &[1000, 1000, 1000], 12),
+                (&["b"], &[20, 1000, 1000], 11),
+                (&["c"], &[1000, 30, 1000], 11),
+                (&["b", "c"], &[20, 200, 1000], 13),
+            ],
+        );
+        let a = analyze(&outcome).unwrap();
+        assert_eq!(outcome.trials[a.best].key, ["b", "c"]);
+        // q3 reads the whole table under (b, c) and 1% under (a).
+        assert_eq!(a.hints.len(), 1);
+        assert_eq!(a.hints[0].query, "q3");
+        assert_eq!(a.hints[0].better_order_by, ["a"]);
+        assert_eq!(a.hints[0].better_bytes_on_disk, 10);
+        // (20 + 200 + 10) rows of 3 x 1,000.
+        let with = a.with_projections.unwrap();
+        assert!((with - 0.230 / 3.0).abs() < 1e-9, "{}", with);
+    }
+
+    #[test]
+    fn suggested_statements() {
+        let mut table = outcome(&ONE_QUERY, &[(&["a"], &[1], 1)]).table;
+        let key = ["b".to_string(), "toYYYYMM(day)".to_string()];
+        assert_eq!(
+            copy_sql(&table, &key),
+            [
+                "CREATE TABLE d.t_chordin AS d.t\nENGINE = MergeTree ORDER BY (b, toYYYYMM(day));",
+                "INSERT INTO d.t_chordin SELECT * FROM d.t;"
+            ]
+        );
+        assert_eq!(
+            projection_sql(&copy_name(&table), &key),
+            [
+                "ALTER TABLE d.t_chordin ADD PROJECTION by_b_toyyyymm_day (SELECT * ORDER BY b, toYYYYMM(day));",
+                "ALTER TABLE d.t_chordin MATERIALIZE PROJECTION by_b_toyyyymm_day;"
+            ]
+        );
+
+        table.name = "t-1".to_string();
+        table.engine = "ReplacingMergeTree".to_string();
+        table.engine_args = vec!["ver".to_string()];
+        table.partition_key = "toYear(day)".to_string();
+        table.settings = vec!["index_granularity = 1024".to_string()];
+        assert!(copy_sql(&table, &key)[0].ends_with("SETTINGS index_granularity = 1024;"));
+        table.settings = vec![
+            "index_granularity = 8192".to_string(),
+            "allow_nullable_key = 1".to_string(),
+        ];
+        assert!(copy_sql(&table, &key)[0].ends_with("SETTINGS allow_nullable_key = 1;"));
+        table.settings = vec!["index_granularity = 1024".to_string()];
+        assert_eq!(
+            copy_sql(&table, &key)[0],
+            "CREATE TABLE d.`t-1_chordin` AS d.`t-1`\nENGINE = ReplacingMergeTree(ver) PARTITION BY toYear(day) ORDER BY (b, toYYYYMM(day)) SETTINGS index_granularity = 1024;"
+        );
+    }
+}

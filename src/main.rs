@@ -1,0 +1,239 @@
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use chordin::record;
+use chordin::run::{try_orderings, TryOptions};
+use chordin::sql;
+use chordin::text::{self, Style};
+
+/// Tries ORDER BY candidates for a ClickHouse table on a local copy of its rows and ranks
+/// them by how much of the table your queries have to read.
+#[derive(Parser)]
+#[command(name = "chordin", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+// One value of this exists per process, so the size of its largest variant costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build the table once per candidate ORDER BY, run the queries, rank the candidates
+    Try(TryArgs),
+    /// Print the report of an earlier run from its record, without running anything
+    Show(ShowArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    /// Colors when the report goes to a terminal and NO_COLOR is not set
+    Auto,
+    Always,
+    Never,
+}
+
+impl Color {
+    fn style(self) -> Style {
+        let color = match self {
+            Color::Always => true,
+            Color::Never => false,
+            Color::Auto => {
+                std::io::stdout().is_terminal()
+                    && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+            }
+        };
+        Style { color }
+    }
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    /// A file written by `chordin try --record` or `chordin try --json`
+    #[arg(value_name = "RECORD")]
+    record: PathBuf,
+
+    /// Rows of the ranking to print
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    top: usize,
+
+    #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
+    color: Color,
+}
+
+#[derive(Args)]
+struct TryArgs {
+    /// SQL file holding the CREATE TABLE statement (its other statements are not run)
+    #[arg(long, value_name = "FILE")]
+    schema: PathBuf,
+
+    /// Sample of the table's rows: any file clickhouse-local reads by its extension
+    /// (Parquet, CSV with a header, Native, ...). Columns are matched by name
+    #[arg(long, value_name = "FILE")]
+    data: PathBuf,
+
+    /// SQL file with the SELECT statements to measure, separated by semicolons.
+    /// A `-- weight: N` comment before a statement makes it count N times
+    #[arg(long, value_name = "FILE")]
+    queries: PathBuf,
+
+    /// Table to use when the schema file has several CREATE TABLE statements
+    #[arg(long, value_name = "[DB.]TABLE")]
+    table: Option<String>,
+
+    /// Key expressions to permute, comma-separated, e.g. "town, toYYYYMM(date)".
+    /// Default: the columns the queries mention
+    #[arg(long, value_name = "EXPRS")]
+    columns: Option<String>,
+
+    /// Longest ORDER BY to try
+    #[arg(long, default_value_t = 3, value_name = "N")]
+    depth: usize,
+
+    /// Upper bound for the multi-column orderings; the depth is reduced to stay below it
+    #[arg(long, default_value_t = 400, value_name = "N")]
+    max_trials: u64,
+
+    /// Rows in the real table, when --data is a sample of it. Granules in the trial tables
+    /// shrink by the same ratio, so that keys prune on the sample the way they do on the
+    /// real table
+    #[arg(long, value_name = "N")]
+    table_rows: Option<u64>,
+
+    /// Times each query runs per ordering (the duration reported is the fastest run)
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    runs: usize,
+
+    /// Rows of the ranking to print
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    top: usize,
+
+    /// Also write the record of the run to this file: every input, every trial and the
+    /// conclusions, as JSON. `chordin show FILE` prints the report from it again
+    #[arg(long, value_name = "FILE")]
+    record: Option<PathBuf>,
+
+    /// Print the record on stdout instead of the report
+    #[arg(long)]
+    json: bool,
+
+    #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
+    color: Color,
+
+    /// Where the trial tables are built. Default: a directory under the system temp dir,
+    /// removed at the end
+    #[arg(long, value_name = "DIR")]
+    work_dir: Option<PathBuf>,
+
+    /// Keep every trial's data directory and scripts
+    #[arg(long)]
+    keep: bool,
+
+    /// The clickhouse binary to run as `clickhouse local`
+    #[arg(
+        long,
+        env = "CHORDIN_CLICKHOUSE",
+        default_value = "clickhouse",
+        value_name = "PATH"
+    )]
+    clickhouse: PathBuf,
+
+    /// No progress on stderr (a terminal gets one line that is redrawn, anything else
+    /// a line per trial)
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Cmd::Try(args) => try_command(args),
+        Cmd::Show(args) => show_command(args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("chordin: {}", error);
+            for cause in error.chain().skip(1) {
+                eprintln!("  {}", cause);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A run takes minutes: a record that cannot be written should be found out before it.
+fn check_record_path(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        bail!("--record {} is a directory", path.display());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.is_dir() {
+            bail!("--record: there is no directory {}", parent.display());
+        }
+    }
+    Ok(())
+}
+
+fn show_command(args: ShowArgs) -> Result<()> {
+    let text = std::fs::read_to_string(&args.record)
+        .with_context(|| format!("could not read {}", args.record.display()))?;
+    let outcome =
+        record::read(&text).with_context(|| format!("could not use {}", args.record.display()))?;
+    print!("{}", text::render(&outcome, args.top, args.color.style())?);
+    Ok(())
+}
+
+fn try_command(args: TryArgs) -> Result<()> {
+    if let Some(path) = &args.record {
+        check_record_path(path)?;
+    }
+    let columns: Vec<String> = match &args.columns {
+        Some(list) => sql::split_top_level(list, b',')
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect(),
+        None => Vec::new(),
+    };
+    let opts = TryOptions {
+        schema: args.schema,
+        data: args.data,
+        queries: args.queries,
+        table: args.table,
+        columns,
+        depth: args.depth.max(1),
+        max_trials: args.max_trials,
+        runs: args.runs.max(1),
+        table_rows: args.table_rows,
+        work_dir: args.work_dir,
+        keep: args.keep,
+        clickhouse: args.clickhouse,
+        quiet: args.quiet,
+    };
+    let outcome = try_orderings(&opts)?;
+    let record = record::write(&outcome)?;
+    if let Some(path) = &args.record {
+        std::fs::write(path, &record)
+            .with_context(|| format!("could not write {}", path.display()))?;
+    }
+    if args.json {
+        print!("{}", record);
+    } else {
+        print!("{}", text::render(&outcome, args.top, args.color.style())?);
+    }
+    if let Some(path) = &args.record {
+        eprintln!(
+            "\nrecord: {}  (chordin show {} prints this report again)",
+            path.display(),
+            path.display()
+        );
+    }
+    if let Some(dir) = &outcome.work_dir {
+        eprintln!("work directory left in place: {}", dir.display());
+    }
+    Ok(())
+}
