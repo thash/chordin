@@ -83,6 +83,7 @@ impl Fixture {
             max_trials: 400,
             runs: 1,
             table_rows,
+            timezone: None,
             work_dir: Some(self.dir.join("work")),
             keep: false,
             clickhouse: self.bin.clone(),
@@ -505,4 +506,86 @@ fn drops_a_projection_clickhouse_does_not_use() {
         assert!(report.contains("ADD PROJECTION by_id"), "{}", report);
     }
     assert!(!report.contains("separate trials"), "{}", report);
+}
+
+#[test]
+fn reads_times_in_the_given_time_zone() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("timezone", bin.clone());
+    // One row per minute for ten days, the last one at 2024-01-10 23:59 UTC.
+    let ticks = fixture.dir.join("ticks.parquet");
+    let out = Command::new(&bin)
+        .arg("local")
+        .arg("--path")
+        .arg(fixture.dir.join("generate-ticks"))
+        .arg("--query")
+        .arg(format!(
+            "INSERT INTO FUNCTION file('{}', 'Parquet') \
+             SELECT number AS id, toDateTime('2024-01-01 00:00:00', 'UTC') + number * 60 AS at \
+             FROM numbers(14400)",
+            ticks.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let schema = fixture.write(
+        "ticks.sql",
+        "CREATE TABLE shop.ticks (id UInt64, at DateTime) ENGINE = MergeTree ORDER BY at \
+         SETTINGS index_granularity = 60;\n",
+    );
+    // The last three hours on a server in UTC. In Tokyo the same text means nine hours
+    // earlier, and the query reads twelve hours.
+    let queries = fixture.write(
+        "ticks-queries.sql",
+        "SELECT sum(id) FROM shop.ticks WHERE at >= '2024-01-10 21:00:00';\n",
+    );
+    let share_in = |zone: &str| {
+        let outcome = try_orderings(&TryOptions {
+            data: ticks.clone(),
+            timezone: Some(zone.to_string()),
+            work_dir: Some(fixture.dir.join(format!("work-{}", zone.replace('/', "-")))),
+            ..fixture.options(&schema, &queries, None)
+        })
+        .unwrap();
+        assert_eq!(outcome.run.timezone.as_deref(), Some(zone));
+        assert!(
+            outcome.notes.iter().any(|n| n.contains(zone)),
+            "{:?}",
+            outcome.notes
+        );
+        let today = outcome
+            .trials
+            .iter()
+            .find(|t| t.key == outcome.current)
+            .unwrap();
+        report::score(today, &outcome.queries, outcome.total_rows)
+    };
+    let utc = share_in("UTC");
+    let tokyo = share_in("Asia/Tokyo");
+    assert!(utc < 0.02, "in UTC the query reads {}", utc);
+    assert!(
+        tokyo > 2.0 * utc,
+        "in Tokyo the query reads {}, in UTC {}",
+        tokyo,
+        utc
+    );
+
+    // A zone clickhouse does not know is refused before anything runs.
+    let error = try_orderings(&TryOptions {
+        data: ticks.clone(),
+        timezone: Some("Nope/Zone".to_string()),
+        work_dir: Some(fixture.dir.join("work-unknown")),
+        ..fixture.options(&schema, &queries, None)
+    })
+    .err()
+    .unwrap();
+    assert!(
+        error.to_string().contains("does not know this time zone"),
+        "{}",
+        error
+    );
 }

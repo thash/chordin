@@ -28,7 +28,8 @@ next
       --schema default.uk_prices_3/schema.sql \
       --data default.uk_prices_3/sample.parquet \
       --queries default.uk_prices_3/queries.sql \
-      --table-rows 30033202
+      --table-rows 30033202 \
+      --timezone UTC
 ```
 
 That pull took about 7 seconds. chordin only reads from the server.
@@ -82,7 +83,7 @@ GRANT REMOTE ON *.* TO chordin_ro;  -- to read the query log of every replica
 | `schema.sql` | The output of `SHOW CREATE TABLE` |
 | `sample.parquet` | About `--sample-rows` rows, taken evenly from the whole table |
 | `queries.sql` | One statement per query shape, with its number of runs as `-- weight: N` |
-| `table.json` | Rows in the table, the sampling rate, the server's version and time zone |
+| `table.json` | Rows in the table, the sampling rate, the server's version and time zone. The `chordin try` command that pull prints carries both the row count and the zone |
 | `query_log.jsonl` | The rows `queries.sql` was made from, one per query shape |
 | `pull.sql` | The script that ran on the server |
 

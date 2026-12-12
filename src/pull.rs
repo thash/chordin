@@ -375,6 +375,11 @@ impl Pulled {
             words.push("--table-rows".into());
             words.push(self.info.rows.to_string());
         }
+        // The times in the queries were written for the server's zone.
+        if !self.info.server_timezone.is_empty() {
+            words.push("--timezone".into());
+            words.push(shell_word(&self.info.server_timezone));
+        }
         words
     }
 }
@@ -875,7 +880,7 @@ mod tests {
         assert_eq!(
             pulled.next_command().join(" "),
             "chordin try --schema 'my dir/schema.sql' --data 'my dir/sample.parquet' \
-             --queries 'my dir/queries.sql' --table-rows 30000000"
+             --queries 'my dir/queries.sql' --table-rows 30000000 --timezone UTC"
         );
         let text = render(&pulled, Style { color: false });
         assert!(text.contains("pull db.events  ·  ClickHouse 26.8.1"));
@@ -883,7 +888,8 @@ mod tests {
         assert!(text.contains("1 query, 40 runs in the last 30 days"));
         assert!(text.contains("  40×  WHERE a = 1\n"));
         assert!(text.contains("left out: 1 query shape that read other tables as well"));
-        assert!(text.contains("      --table-rows 30000000\n"));
+        assert!(text.contains("      --table-rows 30000000 \\\n"));
+        assert!(text.contains("      --timezone UTC\n"));
 
         // The whole table: no --table-rows. No queries: the report says what to do.
         pulled.sample_rows = 30_000_000;

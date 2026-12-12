@@ -170,6 +170,12 @@ struct TryArgs {
     #[arg(long, value_name = "N")]
     table_rows: Option<u64>,
 
+    /// Time zone of the server the queries ran on, such as UTC, when this machine is in
+    /// another one. A time without a zone in a query, like '2026-01-02 03:00:00', then
+    /// means what it meant on the server
+    #[arg(long, value_name = "ZONE")]
+    timezone: Option<String>,
+
     /// Times each query runs per ordering (the duration reported is the fastest run)
     #[arg(long, default_value_t = 1, value_name = "N")]
     runs: usize,
@@ -297,6 +303,7 @@ fn try_command(args: TryArgs) -> Result<()> {
         max_trials: args.max_trials,
         runs: args.runs.max(1),
         table_rows: args.table_rows,
+        timezone: args.timezone,
         work_dir: args.work_dir,
         keep: args.keep,
         clickhouse: args.clickhouse,

@@ -584,6 +584,7 @@ pub(crate) mod tests {
                 runs: 1,
                 table_rows: None,
                 granule_rows: 8192,
+                timezone: None,
             },
             table: Table {
                 database: "d".to_string(),

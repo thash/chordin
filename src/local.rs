@@ -27,21 +27,53 @@ pub enum Mode {
 pub struct Local {
     bin: PathBuf,
     config: PathBuf,
+    /// The time zone clickhouse-local runs in. None: the zone of this machine.
+    timezone: Option<String>,
 }
 
 impl Local {
     /// `work` receives the config file. It has to be a directory nothing else writes to:
     /// clickhouse-local also reads the `conf.d` and `config.d` directories next to its config.
-    pub fn new(bin: &Path, work: &Path) -> Result<Local> {
+    ///
+    /// With a `timezone`, clickhouse-local runs as a server in that zone does: a time
+    /// written without a zone, such as `'2026-01-02 03:00:00'`, means that time there.
+    pub fn new(bin: &Path, work: &Path, timezone: Option<&str>) -> Result<Local> {
         let config = work.join("clickhouse-local.xml");
         std::fs::write(&config, CONFIG)
             .with_context(|| format!("could not write {}", config.display()))?;
         let local = Local {
             bin: bin.to_path_buf(),
             config,
+            timezone: timezone.map(str::to_string),
         };
         local.version()?;
+        if let Some(zone) = timezone {
+            local.check_timezone(zone, work)?;
+        }
         Ok(local)
+    }
+
+    /// clickhouse-local takes its time zone from the environment, not from its config file.
+    fn check_timezone(&self, zone: &str, work: &Path) -> Result<()> {
+        let scratch = work.join("timezone");
+        let out = self
+            .command()
+            .arg("--path")
+            .arg(&scratch)
+            .arg("--query")
+            .arg("SELECT timezone()")
+            .stdin(Stdio::null())
+            .output()
+            .context("could not start clickhouse-local")?;
+        let _ = std::fs::remove_dir_all(&scratch);
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            bail!(
+                "--timezone {}: clickhouse does not know this time zone; use a name from \
+                 system.time_zones, such as UTC or Asia/Tokyo",
+                zone
+            );
+        }
+        Ok(())
     }
 
     fn command(&self) -> Command {
@@ -53,6 +85,9 @@ impl Local {
             .unwrap_or_default();
         if !name.ends_with("-local") {
             cmd.arg("local");
+        }
+        if let Some(zone) = &self.timezone {
+            cmd.env("TZ", zone);
         }
         cmd
     }

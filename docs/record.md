@@ -35,7 +35,8 @@ with the summary a newer chordin gives for the same trials.
 
 `sample_rows` is the number of rows in every trial table. `table_rows` is the value of
 `--table-rows`, or `null`. `granule_rows` is the `index_granularity` of the trial tables,
-which is smaller than the table's own when the data file is a sample.
+which is smaller than the table's own when the data file is a sample. `timezone` is the
+value of `--timezone`, and absent when the option was not given.
 
 ## `summary`
 

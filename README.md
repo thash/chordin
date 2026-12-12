@@ -50,6 +50,7 @@ cargo install --git https://github.com/thash/chordin
 | `--data FILE` | A sample of the table's rows: Parquet, CSV with a header, or another format `clickhouse local` knows by the file name. |
 | `--queries FILE` | The `SELECT` statements to measure, separated by semicolons. `-- weight: N` before a statement makes it count N times. |
 | `--table-rows N` | The number of rows in the real table, when `--data` is a sample of it. |
+| `--timezone ZONE` | The time zone of the server the queries ran on, such as `UTC`, when your machine is in another one. |
 
 `chordin try --help` lists the other options. [docs/inputs.md](docs/inputs.md) shows how
 to take a sample that gives usable numbers.

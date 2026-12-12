@@ -69,6 +69,22 @@ for the weights.
 Statements that are not `SELECT` are left out with a note. So is a query that fails on the
 local table, for example because it reads a dictionary that is not there.
 
+### The time zone
+
+A time without a zone means the time in the zone of the machine that runs the query:
+
+```sql
+SELECT count() FROM db.events WHERE at >= '2023-02-28 23:00:00';
+```
+
+On a server in UTC this is the last hour of February. On a laptop in Tokyo the same text is
+a moment nine hours earlier, and the query reads ten hours. On a sample of a table of sensor
+readings that ends soon after that hour, it read 121 rows in UTC and 1,309 in Tokyo.
+
+`--timezone UTC` makes the trial tables and the queries run as on a server in UTC. Give it
+when the server is in another time zone than your machine and a query compares a
+`DateTime` column with a time. `chordin pull` prints the option with the server's zone.
+
 ## The search space
 
 chordin picks the candidate columns from the queries. `--columns` sets them by hand, which
