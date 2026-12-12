@@ -109,7 +109,8 @@ FROM `default`.`uk_prices_3`
 INTO OUTFILE '/work/default.uk_prices_3/table.json' FORMAT JSONEachRow;
 
 -- One row per query shape: statements that differ only in their constants are one shape.
-SELECT toString(hash) AS hash, runs, last_run, read_rows, other_tables,
+SELECT toString(hash) AS hash, runs, last_run, example_read_rows AS read_rows,
+    avg_read_rows AS read_rows_avg, other_tables,
     count() OVER () AS shapes, example AS query /* chordin pull */
 FROM
 (
@@ -117,9 +118,10 @@ FROM
         normalized_query_hash AS hash,
         count() AS runs,
         max(event_time) AS last_run,
-        toUInt64(avg(read_rows)) AS read_rows,
         arraySort(arrayFilter(t -> t != 'default.uk_prices_3', groupUniqArrayArray(tables))) AS other_tables,
-        argMax(query, event_time_microseconds) AS example
+        argMax(query, event_time_microseconds) AS example,
+        argMax(read_rows, event_time_microseconds) AS example_read_rows,
+        toUInt64(avg(read_rows)) AS avg_read_rows
     FROM clusterAllReplicas(default, system.query_log)
     WHERE event_date >= today() - 30
       AND type = 'QueryFinish' AND query_kind = 'Select' AND is_initial_query
@@ -189,14 +191,15 @@ much a query matters.
 
 ### What the server read
 
-`query_log.jsonl` keeps `read_rows`, the rows the server read per run of a shape, on
-average. Next to the `today` column of `chordin try` it shows how close the trial tables
-are to the real one:
+`query_log.jsonl` keeps `read_rows`, the rows the server read for the statement that went
+into `queries.sql`, and `read_rows_avg`, the average over all runs of its shape. Next to
+the `today` column of `chordin try`, `read_rows` shows how close the trial tables are to
+the real one:
 
 | Query | Server, `read_rows` | Share of 30,033,202 rows | `today` in `chordin try` |
 |---|---|---|---|
-| `WHERE postcode1 = 'RG1'` | 36,866 | 0.12% | 0.22% |
-| `WHERE town = 'BATH'` | 460,925 | 1.5% | 100% |
+| `WHERE postcode1 = 'RG1'` | 73,731 | 0.25% | 0.22% |
+| `WHERE town = 'BATH'` | 73,728 | 0.25% | 100% |
 | `WHERE district = 'GREENWICH' AND date >= …` | 30,033,199 | 100% | 100% |
 
 The second row differs because the table has a projection sorted by `town`, and chordin

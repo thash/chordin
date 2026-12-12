@@ -188,7 +188,8 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
          INTO OUTFILE {table_json} FORMAT JSONEachRow;\n\
          \n\
          -- One row per query shape: statements that differ only in their constants are one shape.\n\
-         SELECT toString(hash) AS hash, runs, last_run, read_rows, other_tables,\n\
+         SELECT toString(hash) AS hash, runs, last_run, example_read_rows AS read_rows,\n\
+         \x20   avg_read_rows AS read_rows_avg, other_tables,\n\
          \x20   count() OVER () AS shapes, example AS query {MARKER}\n\
          FROM\n\
          (\n\
@@ -196,9 +197,10 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
          \x20       normalized_query_hash AS hash,\n\
          \x20       count() AS runs,\n\
          \x20       max(event_time) AS last_run,\n\
-         \x20       toUInt64(avg(read_rows)) AS read_rows,\n\
          \x20       arraySort(arrayFilter(t -> t != {logged}, groupUniqArrayArray(tables))) AS other_tables,\n\
-         \x20       argMax(query, event_time_microseconds) AS example\n\
+         \x20       argMax(query, event_time_microseconds) AS example,\n\
+         \x20       argMax(read_rows, event_time_microseconds) AS example_read_rows,\n\
+         \x20       toUInt64(avg(read_rows)) AS avg_read_rows\n\
          \x20   FROM clusterAllReplicas(default, system.query_log)\n\
          \x20   WHERE event_date >= today() - {days}\n\
          \x20     AND type = 'QueryFinish' AND query_kind = 'Select' AND is_initial_query\n\
@@ -264,9 +266,12 @@ pub struct Shape {
     #[serde(deserialize_with = "number")]
     pub runs: u64,
     pub last_run: String,
-    /// Rows a run read on the server, on average.
+    /// Rows the server read for the statement in `query`.
     #[serde(default, deserialize_with = "number")]
     pub read_rows: u64,
+    /// Rows a run of the shape read on the server, on average.
+    #[serde(default, deserialize_with = "number")]
+    pub read_rows_avg: u64,
     #[serde(default)]
     pub other_tables: Vec<String>,
     /// How many shapes the log had before the limit.
@@ -792,6 +797,7 @@ mod tests {
             runs,
             last_run: "2026-01-02 03:04:05".to_string(),
             read_rows: 1000,
+            read_rows_avg: 900,
             other_tables: other.iter().map(|s| s.to_string()).collect(),
             shapes: 3,
             query: query.to_string(),

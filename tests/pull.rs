@@ -193,6 +193,10 @@ fn pulls_a_table_and_tries_it() {
         "{}",
         queries[1].sql
     );
+    // The log also says what the server read: every row here, since `tenant` is not in
+    // the key.
+    assert_eq!(pulled.shapes[0].read_rows, 300_000);
+    assert_eq!(pulled.shapes[0].read_rows_avg, 300_000);
     let left_out: Vec<_> = pulled
         .shapes
         .iter()
