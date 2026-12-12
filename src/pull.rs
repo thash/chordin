@@ -287,6 +287,14 @@ pub fn parse_shapes(text: &str) -> Result<Vec<Shape>> {
         .collect()
 }
 
+/// `30 days`, or `day` for one.
+fn days_text(days: u32) -> String {
+    match days {
+        1 => "day".to_string(),
+        n => format!("{} days", n),
+    }
+}
+
 /// The statement as it goes into the queries file: no semicolon at its end, since the file
 /// puts its own on the next line, where a trailing `--` comment cannot swallow it.
 fn statement(query: &str) -> &str {
@@ -303,11 +311,11 @@ pub fn queries_file(table: &TableRef, days: u32, timezone: &str, shapes: &[Shape
     let (kept, left_out): (Vec<&Shape>, Vec<&Shape>) =
         shapes.iter().partition(|s| s.other_tables.is_empty());
     let mut out = format!(
-        "-- SELECT statements on {} from system.query_log, last {} days, pulled by chordin {}.\n\
+        "-- SELECT statements on {} from system.query_log, last {}, pulled by chordin {}.\n\
          -- One statement per query shape, with the constants of its latest run.\n\
          -- The weight is the number of times the shape ran.\n",
         table.display(),
-        days,
+        days_text(days),
         env!("CARGO_PKG_VERSION"),
     );
     // The times are the server's.
@@ -614,17 +622,17 @@ pub fn render(pulled: &Pulled, style: Style) -> String {
     };
     let queries = if kept.is_empty() {
         format!(
-            "no SELECT on this table in system.query_log, last {} days",
-            pulled.days
+            "no SELECT on this table in system.query_log, last {}",
+            days_text(pulled.days)
         )
     } else {
         format!(
-            "{} {}, {} {} in the last {} days",
+            "{} {}, {} {} in the last {}",
             kept.len(),
             if kept.len() == 1 { "query" } else { "queries" },
             thousands(runs),
             if runs == 1 { "run" } else { "runs" },
-            pulled.days
+            days_text(pulled.days)
         )
     };
     let rows = [
@@ -898,6 +906,9 @@ mod tests {
         let text = render(&pulled, Style { color: false });
         assert!(text.contains("all 30,000,000 rows"));
         assert!(text.contains("no SELECT on this table in system.query_log, last 30 days"));
+        pulled.days = 1;
+        let text = render(&pulled, Style { color: false });
+        assert!(text.contains("no SELECT on this table in system.query_log, last day"));
         assert!(text.contains("Write the SELECT statements you run on this table to"));
     }
 
