@@ -315,8 +315,12 @@ impl<'a> Bench<'a> {
         // for the same query and table), on one thread it always stops at the same row.
         // The query condition cache remembers which granules a predicate ruled out, so a
         // second query with the same predicate would read less than it does on its own.
-        let mut workload =
-            String::from("SET max_threads = 1;\nSET use_query_condition_cache = 0;\n");
+        // The queries run in the table's database, so that one written against the bare
+        // table name finds the table, as it does on the server it was taken from.
+        let mut workload = format!(
+            "USE {};\nSET max_threads = 1;\nSET use_query_condition_cache = 0;\n",
+            quote_ident(&self.table.database)
+        );
         for _ in 0..self.runs {
             for (i, query) in self.queries.iter().enumerate() {
                 workload.push_str(&format!("SET log_comment = 'chordin:{}';\n", i));

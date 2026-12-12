@@ -118,7 +118,7 @@ fn bar(share: f64, width: usize) -> String {
     out
 }
 
-fn shorten(text: &str, max: usize) -> String {
+pub(crate) fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
     } else {

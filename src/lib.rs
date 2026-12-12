@@ -2,6 +2,7 @@
 //! and ranks them by how much of the table a real workload has to read.
 
 pub mod local;
+pub mod pull;
 pub mod record;
 pub mod report;
 pub mod run;

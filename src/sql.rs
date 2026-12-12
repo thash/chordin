@@ -414,6 +414,22 @@ pub fn parse_table_name(stmt: &str) -> Option<(Option<String>, String)> {
     }
 }
 
+/// `(database, table)` of a table as typed on a command line: `events`, `db.events`, or
+/// either part in backticks. None when something else follows the name.
+pub fn parse_table_ref(text: &str) -> Option<(Option<String>, String)> {
+    let b = text.as_bytes();
+    let (first, next) = read_ident(text, skip_ws(b, 0))?;
+    let after = skip_ws(b, next);
+    if after == b.len() {
+        return Some((None, first));
+    }
+    if b[after] != b'.' {
+        return None;
+    }
+    let (second, end) = read_ident(text, skip_ws(b, after + 1))?;
+    (skip_ws(b, end) == b.len()).then_some((Some(first), second))
+}
+
 fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;

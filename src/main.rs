@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use chordin::pull::{self, PullOptions};
 use chordin::record;
 use chordin::run::{try_orderings, TryOptions};
 use chordin::sql;
@@ -31,6 +32,15 @@ enum Cmd {
     Try(TryArgs),
     /// Print the report of an earlier run from its record, without running anything
     Show(ShowArgs),
+    /// Fetch a table's definition, a sample of its rows and its queries from a server
+    ///
+    /// Runs `clickhouse client` once, with the options after `--`, and writes schema.sql,
+    /// sample.parquet and queries.sql to a directory. The queries are the SELECT
+    /// statements on the table in system.query_log. chordin only reads from the server.
+    ///
+    ///   chordin pull db.events -- --host example.clickhouse.cloud --secure --login
+    #[command(verbatim_doc_comment)]
+    Pull(PullArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -72,6 +82,47 @@ struct ShowArgs {
 
     #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
     color: Color,
+}
+
+#[derive(Args)]
+struct PullArgs {
+    /// The table on the server
+    #[arg(value_name = "[DB.]TABLE")]
+    table: String,
+
+    /// Directory to write to, which has to be new or empty. Default: the table's name
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+
+    /// Take the queries of the last N days from system.query_log
+    #[arg(long, default_value_t = 30, value_name = "N")]
+    days: u32,
+
+    /// Rows to aim for in the sample. A table with fewer rows is taken whole
+    #[arg(long, default_value_t = 5_000_000, value_name = "N")]
+    sample_rows: u64,
+
+    /// Query shapes to take, the most frequent first. Statements that differ only in
+    /// their constants are one shape
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    max_queries: usize,
+
+    #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
+    color: Color,
+
+    /// The clickhouse binary to run as `clickhouse client`
+    #[arg(
+        long,
+        env = "CHORDIN_CLICKHOUSE",
+        default_value = "clickhouse",
+        value_name = "PATH"
+    )]
+    clickhouse: PathBuf,
+
+    /// Connection options for `clickhouse client`, such as --host, --secure, --login or
+    /// --connection. Without any, the client connects to localhost
+    #[arg(last = true, value_name = "CLIENT OPTIONS")]
+    client: Vec<String>,
 }
 
 #[derive(Args)]
@@ -163,6 +214,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Cmd::Try(args) => try_command(args),
         Cmd::Show(args) => show_command(args),
+        Cmd::Pull(args) => pull_command(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -187,6 +239,21 @@ fn check_record_path(path: &Path) -> Result<()> {
             bail!("--record: there is no directory {}", parent.display());
         }
     }
+    Ok(())
+}
+
+fn pull_command(args: PullArgs) -> Result<()> {
+    let opts = PullOptions {
+        table: args.table,
+        out: args.out,
+        days: args.days,
+        sample_rows: args.sample_rows,
+        max_queries: args.max_queries,
+        clickhouse: args.clickhouse,
+        client_args: args.client,
+    };
+    let pulled = pull::pull(&opts)?;
+    print!("{}", pull::render(&pulled, args.color.style()));
     Ok(())
 }
 
