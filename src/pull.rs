@@ -12,10 +12,13 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::report::{human_bytes, thousands};
+use crate::report::{human_bytes, query_label, thousands};
 use crate::run::fresh_dir;
 use crate::sql::{self, display_ident, quote_ident, quote_str};
 use crate::text::{shorten, Style, Tone};
+
+/// What the script makes the server say about a table pull cannot sample.
+const NOT_MERGE_TREE: &str = "chordin: not a MergeTree table";
 
 /// Every statement of the script carries this comment. The query log keeps comments, so a
 /// later pull finds the statements of an earlier one by it and leaves them out.
@@ -75,6 +78,21 @@ impl TableRef {
         }
     }
 
+    /// A condition on `system.tables` that holds for this table.
+    fn in_system_tables(&self) -> String {
+        match &self.database {
+            Some(db) => format!(
+                "database = {} AND name = {}",
+                quote_str(db),
+                quote_str(&self.name)
+            ),
+            None => format!(
+                "database = currentDatabase() AND name = {}",
+                quote_str(&self.name)
+            ),
+        }
+    }
+
     fn display(&self) -> String {
         match &self.database {
             Some(db) => format!("{}.{}", display_ident(db), display_ident(&self.name)),
@@ -111,6 +129,24 @@ pub struct Files {
 }
 
 impl Files {
+    /// Removes the files of a pull by their names, and the directory when this run made it
+    /// and nothing else is in it.
+    fn discard(&self, directory_too: bool) {
+        for path in [
+            &self.script,
+            &self.schema,
+            &self.table,
+            &self.query_log,
+            &self.sample,
+            &self.queries,
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+        if directory_too {
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
     fn in_dir(dir: &Path) -> Files {
         Files {
             dir: dir.to_path_buf(),
@@ -133,6 +169,10 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
     format!(
         "-- Written by chordin pull for {display}. Each result goes to a file next to this one.\n\
          \n\
+         -- Stops here for a view or a Distributed table: the sample is taken by part.\n\
+         SELECT throwIf(engine NOT LIKE '%MergeTree', {not_merge_tree}) {MARKER}\n\
+         FROM system.tables WHERE {in_system_tables} FORMAT Null;\n\
+         \n\
          SHOW CREATE TABLE {t} {MARKER}\n\
          INTO OUTFILE {schema} FORMAT TSVRaw;\n\
          \n\
@@ -142,7 +182,7 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
          INTO OUTFILE {table_json} FORMAT JSONEachRow;\n\
          \n\
          -- One row per query shape: statements that differ only in their constants are one shape.\n\
-         SELECT toString(hash) AS hash, runs, last_run, other_tables,\n\
+         SELECT toString(hash) AS hash, runs, last_run, read_rows, other_tables,\n\
          \x20   count() OVER () AS shapes, example AS query {MARKER}\n\
          FROM\n\
          (\n\
@@ -150,8 +190,9 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
          \x20       normalized_query_hash AS hash,\n\
          \x20       count() AS runs,\n\
          \x20       max(event_time) AS last_run,\n\
+         \x20       toUInt64(avg(read_rows)) AS read_rows,\n\
          \x20       arraySort(arrayFilter(t -> t != {logged}, groupUniqArrayArray(tables))) AS other_tables,\n\
-         \x20       argMax(query, event_time) AS example\n\
+         \x20       argMax(query, event_time_microseconds) AS example\n\
          \x20   FROM clusterAllReplicas(default, system.query_log)\n\
          \x20   WHERE event_date >= today() - {days}\n\
          \x20     AND type = 'QueryFinish' AND query_kind = 'Select' AND is_initial_query\n\
@@ -176,6 +217,8 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
         query_log = path(&files.query_log),
         sample = path(&files.sample),
         marker = quote_str(MARKER),
+        not_merge_tree = quote_str(NOT_MERGE_TREE),
+        in_system_tables = table.in_system_tables(),
         days = opts.days,
         max_queries = opts.max_queries.max(1),
     )
@@ -215,6 +258,9 @@ pub struct Shape {
     #[serde(deserialize_with = "number")]
     pub runs: u64,
     pub last_run: String,
+    /// Rows a run read on the server, on average.
+    #[serde(default, deserialize_with = "number")]
+    pub read_rows: u64,
     #[serde(default)]
     pub other_tables: Vec<String>,
     /// How many shapes the log had before the limit.
@@ -242,7 +288,7 @@ fn statement(query: &str) -> &str {
 
 /// The text of `queries.sql`: the shapes that read this table alone, most frequent first,
 /// each with its number of runs as weight. The shapes that were left out follow as comments.
-pub fn queries_file(table: &TableRef, days: u32, shapes: &[Shape]) -> String {
+pub fn queries_file(table: &TableRef, days: u32, timezone: &str, shapes: &[Shape]) -> String {
     let (kept, left_out): (Vec<&Shape>, Vec<&Shape>) =
         shapes.iter().partition(|s| s.other_tables.is_empty());
     let mut out = format!(
@@ -253,11 +299,17 @@ pub fn queries_file(table: &TableRef, days: u32, shapes: &[Shape]) -> String {
         days,
         env!("CARGO_PKG_VERSION"),
     );
+    // The times are the server's.
+    let zone = match timezone {
+        "" => String::new(),
+        zone => format!(" {}", zone),
+    };
     for shape in &kept {
         out.push_str(&format!(
-            "\n-- weight: {}  (last run {})\n{}\n;\n",
+            "\n-- weight: {}  (last run {}{})\n{}\n;\n",
             shape.runs,
             shape.last_run,
+            zone,
             statement(&shape.query)
         ));
     }
@@ -265,8 +317,9 @@ pub fn queries_file(table: &TableRef, days: u32, shapes: &[Shape]) -> String {
         out.push_str("\n-- Left out, because they read other tables as well:\n");
         for shape in &left_out {
             out.push_str(&format!(
-                "--   {} runs, with {}: {}\n",
+                "--   {} {}, with {}: {}\n",
                 shape.runs,
+                if shape.runs == 1 { "run" } else { "runs" },
                 shape.other_tables.join(", "),
                 crate::workload::first_line(&sql::squeeze(&shape.query))
             ));
@@ -388,8 +441,12 @@ fn explain(stderr: &str) -> Option<&'static str> {
             "The user needs SELECT on the table and on system.query_log, and the REMOTE \
              privilege for reading the query log of every replica.",
         )
-    } else if stderr.contains("_part_offset") || stderr.contains("`_part`") {
-        Some("chordin pull samples by _part and _part_offset, which only MergeTree tables have.")
+    } else if stderr.contains(NOT_MERGE_TREE) {
+        Some(
+            "The table has to be in the MergeTree family, because the sample is taken by \
+             part. For a materialized view or a Distributed table, pull the table that \
+             holds the rows.",
+        )
     } else {
         None
     }
@@ -454,6 +511,7 @@ fn prepare_dir(dir: &Path) -> Result<()> {
 pub fn pull(opts: &PullOptions) -> Result<Pulled> {
     let table = TableRef::parse(&opts.table)?;
     let dir = opts.out.clone().unwrap_or_else(|| table.default_dir());
+    let created = !dir.exists();
     prepare_dir(&dir)?;
     // INTO OUTFILE takes the path as the client sees it, and the client may be given
     // another working directory by its own options.
@@ -463,7 +521,11 @@ pub fn pull(opts: &PullOptions) -> Result<Pulled> {
     std::fs::write(&written.script, script(&table, &written, opts))
         .with_context(|| format!("could not write {}", written.script.display()))?;
 
-    run_client(opts, &written.script)?;
+    if let Err(error) = run_client(opts, &written.script) {
+        // A run that failed leaves nothing behind, so that the same command can be run again.
+        written.discard(created);
+        return Err(error);
+    }
 
     let read = |path: &Path| {
         std::fs::read_to_string(path)
@@ -472,8 +534,11 @@ pub fn pull(opts: &PullOptions) -> Result<Pulled> {
     let info: TableInfo = serde_json::from_str(read(&written.table)?.trim())
         .with_context(|| format!("unexpected content in {}", written.table.display()))?;
     let shapes = parse_shapes(&read(&written.query_log)?)?;
-    std::fs::write(&written.queries, queries_file(&table, opts.days, &shapes))
-        .with_context(|| format!("could not write {}", written.queries.display()))?;
+    std::fs::write(
+        &written.queries,
+        queries_file(&table, opts.days, &info.server_timezone, &shapes),
+    )
+    .with_context(|| format!("could not write {}", written.queries.display()))?;
     let sample_rows = parquet_rows(&opts.clickhouse, &written.sample)?;
     let sample_bytes = std::fs::metadata(&written.sample)
         .map(|m| m.len())
@@ -566,13 +631,16 @@ pub fn render(pulled: &Pulled, style: Style) -> String {
             what
         ));
     }
-    out.push_str(&style.paint(Tone::Dim, &format!("  in {}\n", pulled.files.dir.display())));
+    let dim = |out: &mut String, line: String| {
+        out.push_str(&style.paint(Tone::Dim, &line));
+        out.push('\n');
+    };
+    dim(&mut out, format!("  in {}", pulled.files.dir.display()));
 
     if !kept.is_empty() {
         out.push('\n');
         out.push_str(&style.paint(Tone::Bold, "queries"));
-        out.push_str(&style.paint(Tone::Dim, "  runs, and the latest statement of each shape"));
-        out.push('\n');
+        dim(&mut out, "  how often each one ran".to_string());
         let digits = kept
             .iter()
             .map(|s| thousands(s.runs).len())
@@ -584,34 +652,34 @@ pub fn render(pulled: &Pulled, style: Style) -> String {
                 "  {}{}×  {}\n",
                 " ".repeat(digits - runs.len()),
                 runs,
-                sql::printable(&shorten(&sql::squeeze(&shape.query), 84))
+                sql::printable(&shorten(&query_label(&shape.query), 84))
             ));
         }
         if kept.len() > LISTED {
-            out.push_str(&style.paint(Tone::Dim, &format!("  and {} more\n", kept.len() - LISTED)));
+            dim(&mut out, format!("  and {} more", kept.len() - LISTED));
         }
         if total_shapes > pulled.shapes.len() as u64 {
-            out.push_str(&style.paint(
-                Tone::Dim,
-                &format!(
-                    "  the log has {} query shapes on this table; the most frequent were taken\n",
+            dim(
+                &mut out,
+                format!(
+                    "  the log has {} query shapes on this table; the most frequent were taken",
                     thousands(total_shapes)
                 ),
-            ));
+            );
         }
     }
     if !left_out.is_empty() {
-        out.push_str(&style.paint(
-            Tone::Dim,
-            &format!(
-                "  left out: {} that read other tables as well\n",
+        dim(
+            &mut out,
+            format!(
+                "  left out: {} that read other tables as well",
                 if left_out.len() == 1 {
                     "1 query shape".to_string()
                 } else {
                     format!("{} query shapes", left_out.len())
                 }
             ),
-        ));
+        );
     }
 
     out.push('\n');
@@ -686,11 +754,15 @@ mod tests {
         let table = TableRef::parse("db.events").unwrap();
         let files = Files::in_dir(Path::new("/tmp/it's here"));
         let text = script(&table, &files, &options("db.events"));
-        // Four statements, each to its own file, each with the marker.
+        // A check of the engine, then four statements that each write a file. All of them
+        // carry the marker.
         let statements = sql::split_statements(&text);
-        assert_eq!(statements.len(), 4);
+        assert_eq!(statements.len(), 5);
+        assert!(statements[0].contains("database = 'db' AND name = 'events'"));
         for statement in &statements {
             assert!(statement.contains(MARKER), "{}", statement);
+        }
+        for statement in &statements[1..] {
             assert!(statement.contains("INTO OUTFILE '/tmp/it\\'s here/"));
         }
         assert!(text.contains("SHOW CREATE TABLE `db`.`events`"));
@@ -706,6 +778,7 @@ mod tests {
             hash: "1".to_string(),
             runs,
             last_run: "2026-01-02 03:04:05".to_string(),
+            read_rows: 1000,
             other_tables: other.iter().map(|s| s.to_string()).collect(),
             shapes: 3,
             query: query.to_string(),
@@ -741,7 +814,7 @@ mod tests {
                 &["db.users"],
             ),
         ];
-        let text = queries_file(&table, 30, &shapes);
+        let text = queries_file(&table, 30, "UTC", &shapes);
         let (queries, notes) = crate::workload::parse(&text);
         assert!(notes.is_empty());
         assert_eq!(queries.len(), 2);
@@ -753,6 +826,7 @@ mod tests {
         // The comment at the end of a statement does not take the semicolon with it.
         assert_eq!(queries[1].weight, 7.0);
         assert!(text.contains("--   5 runs, with db.users: SELECT 1 FROM db.events JOIN"));
+        assert!(text.contains("-- weight: 40  (last run 2026-01-02 03:04:05 UTC)\n"));
     }
 
     #[test]
@@ -788,7 +862,7 @@ mod tests {
         assert!(text.contains("pull db.events  ·  ClickHouse 26.8.1"));
         assert!(text.contains("5,000,100 of 30,000,000 rows, 1 in 6  ·  300.0 MiB"));
         assert!(text.contains("1 query, 40 runs in the last 30 days"));
-        assert!(text.contains("  40×  SELECT count() FROM db.events WHERE a = 1"));
+        assert!(text.contains("  40×  WHERE a = 1\n"));
         assert!(text.contains("left out: 1 query shape that read other tables as well"));
         assert!(text.contains("      --table-rows 30000000\n"));
 
@@ -810,6 +884,11 @@ mod tests {
         assert!(explain("Code: 497. ... (ACCESS_DENIED)")
             .unwrap()
             .contains("REMOTE"));
+        assert!(explain(
+            "Code: 395. DB::Exception: chordin: not a MergeTree table: while executing"
+        )
+        .unwrap()
+        .contains("MergeTree family"));
         assert!(explain("Code: 60. Table does not exist").is_none());
     }
 }

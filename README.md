@@ -54,6 +54,16 @@ cargo install --git https://github.com/thash/chordin
 `chordin try --help` lists the other options. [docs/inputs.md](docs/inputs.md) shows how
 to take a sample that gives usable numbers.
 
+`chordin pull` writes the three files from a running server. The queries are the `SELECT`
+statements on the table in `system.query_log`, weighted by how often they ran:
+
+```
+chordin pull db.events -- --host abc123.clickhouse.cloud --secure --login
+```
+
+The options after `--` go to `clickhouse client`, and without them it connects to
+localhost. [docs/pull.md](docs/pull.md) shows what pull runs on the server.
+
 ## How it works
 
 1. chordin measures the current `ORDER BY` and the table with no key (`ORDER BY tuple()`).
@@ -120,6 +130,8 @@ The record is the format for scripts and coding agents.
   stops early reads more rows than chordin reports.
 - A query that needs a second table or a dictionary fails locally. chordin leaves it out
   and says so.
+- `chordin pull` reads the query log through the cluster named `default`, which ClickHouse
+  Cloud and the stock server configuration have. Other cluster names are not supported.
 
 ## Misc
 

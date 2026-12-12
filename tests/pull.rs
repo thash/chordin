@@ -241,6 +241,15 @@ fn pulls_a_table_and_tries_it() {
         "{}",
         error
     );
+    // A failed pull leaves nothing behind.
+    assert!(!server.dir.join("nothing").exists());
+
+    // A view has no parts to sample by: pull says so before it reads anything.
+    server.client("CREATE VIEW shop.recent AS SELECT * FROM shop.events WHERE day >= '2024-12-01'");
+    let error = pull(&server.options("shop.recent", &server.dir.join("view")))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("MergeTree family"), "{}", error);
 
     // A table nobody has queried still gives a schema and a sample.
     server.client("CREATE TABLE shop.quiet (a UInt32) ENGINE = MergeTree ORDER BY a; INSERT INTO shop.quiet SELECT number FROM numbers(1000)");
@@ -282,11 +291,7 @@ fn the_command_passes_the_client_options_on() {
     );
     assert!(stdout.contains("  ·  pull t  ·  ClickHouse "), "{}", stdout);
     assert!(stdout.contains("all 5,000 rows"), "{}", stdout);
-    assert!(
-        stdout.contains("1×  SELECT count() FROM default.t WHERE b = 3"),
-        "{}",
-        stdout
-    );
+    assert!(stdout.contains("1×  WHERE b = 3\n"), "{}", stdout);
     // The directory has a space in its name: the command to copy quotes it.
     assert!(stdout.contains("out dir/schema.sql'"), "{}", stdout);
     assert!(out.join("sample.parquet").is_file());

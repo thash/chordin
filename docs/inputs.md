@@ -1,6 +1,8 @@
 # Preparing the inputs
 
 chordin needs three files: the table definition, a sample of the rows and the queries.
+[`chordin pull`](pull.md) writes all three from a running server. This page is about
+preparing them by hand.
 
 ## The table definition
 
