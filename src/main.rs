@@ -107,6 +107,11 @@ struct PullArgs {
     #[arg(long, default_value_t = 50, value_name = "N")]
     max_queries: usize,
 
+    /// Leave out query shapes that ran fewer than N times, such as the statements
+    /// somebody typed once
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    min_runs: u64,
+
     #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
     color: Color,
 
@@ -249,6 +254,7 @@ fn pull_command(args: PullArgs) -> Result<()> {
         days: args.days,
         sample_rows: args.sample_rows,
         max_queries: args.max_queries,
+        min_runs: args.min_runs,
         clickhouse: args.clickhouse,
         client_args: args.client,
     };

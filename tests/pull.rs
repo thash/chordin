@@ -113,6 +113,7 @@ impl Server {
             days: 30,
             sample_rows: 100_000,
             max_queries: 50,
+            min_runs: 1,
             clickhouse: self.bin.clone(),
             client_args: vec!["--port".to_string(), self.port.to_string()],
         }
@@ -198,6 +199,13 @@ fn pulls_a_table_and_tries_it() {
     let again = pull(&server.options("shop.events", &server.dir.join("again"))).unwrap();
     assert_eq!(again.shapes.len(), pulled.shapes.len());
     assert_eq!(again.sample_rows, pulled.sample_rows);
+
+    // With --min-runs 3, the shape that ran twice and the join that ran once stay out.
+    let mut frequent = server.options("shop.events", &server.dir.join("frequent"));
+    frequent.min_runs = 3;
+    let frequent = pull(&frequent).unwrap();
+    assert_eq!(frequent.shapes.len(), 1);
+    assert_eq!(frequent.shapes[0].runs, 3);
 
     // The files are what `chordin try` takes, and the query written against the bare
     // table name runs in the trial tables.

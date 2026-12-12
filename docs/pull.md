@@ -177,9 +177,10 @@ SELECT toYear(date) AS year, round(avg(price)) AS avg_price, count() AS sales FR
 
 The last two lines are from another table, which had a join in its log.
 
-`queries.sql` is a file for you to edit. The two statements with one run in the output
-above were typed by hand once. Delete what is not part of the workload, and change a weight
-that does not reflect how much a query matters.
+The two statements with one run in the output above were typed by hand once.
+`--min-runs 2` keeps such statements out. `queries.sql` is also a file for you to edit:
+delete what is not part of the workload, and change a weight that does not reflect how
+much a query matters.
 
 ## Options
 
@@ -189,6 +190,7 @@ that does not reflect how much a query matters.
 | `--days N` | 30 | How far back to read the query log |
 | `--sample-rows N` | 5000000 | Rows to aim for in the sample |
 | `--max-queries N` | 50 | Query shapes to take, the most frequent first |
+| `--min-runs N` | 1 | Leave out the shapes that ran fewer than N times |
 | `--clickhouse PATH` | `clickhouse` | The binary to run as `clickhouse client` |
 
 ## Limits

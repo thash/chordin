@@ -31,6 +31,8 @@ pub struct PullOptions {
     pub days: u32,
     pub sample_rows: u64,
     pub max_queries: usize,
+    /// Shapes that ran fewer times than this are not taken.
+    pub min_runs: u64,
     pub clickhouse: PathBuf,
     /// Everything after `--`: passed to `clickhouse client` untouched.
     pub client_args: Vec<String>,
@@ -166,6 +168,10 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
     let t = table.sql();
     let logged = table.logged();
     let sample_rows = opts.sample_rows.max(1);
+    let having = match opts.min_runs {
+        0 | 1 => String::new(),
+        n => format!("\n    HAVING runs >= {}", n),
+    };
     format!(
         "-- Written by chordin pull for {display}. Each result goes to a file next to this one.\n\
          \n\
@@ -198,7 +204,7 @@ pub fn script(table: &TableRef, files: &Files, opts: &PullOptions) -> String {
          \x20     AND type = 'QueryFinish' AND query_kind = 'Select' AND is_initial_query\n\
          \x20     AND has(tables, {logged})\n\
          \x20     AND position(query, {marker}) = 0\n\
-         \x20   GROUP BY hash\n\
+         \x20   GROUP BY hash{having}\n\
          )\n\
          ORDER BY notEmpty(other_tables), runs DESC, last_run DESC, hash\n\
          LIMIT {max_queries}\n\
@@ -721,6 +727,7 @@ mod tests {
             days: 30,
             sample_rows: 5_000_000,
             max_queries: 50,
+            min_runs: 1,
             clickhouse: PathBuf::from("clickhouse"),
             client_args: Vec::new(),
         }
@@ -771,6 +778,12 @@ mod tests {
         assert!(text.contains("clusterAllReplicas(default, system.query_log)"));
         assert!(text.contains("intDiv(count(), 5000000)"));
         assert!(text.contains("LIMIT 50"));
+        assert!(!text.contains("HAVING"));
+
+        // --min-runs drops the shapes that ran less often, on the server.
+        let mut opts = options("db.events");
+        opts.min_runs = 3;
+        assert!(script(&table, &files, &opts).contains("GROUP BY hash\n    HAVING runs >= 3\n"));
     }
 
     fn shape(runs: u64, query: &str, other: &[&str]) -> Shape {
