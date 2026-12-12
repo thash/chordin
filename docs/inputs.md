@@ -79,7 +79,7 @@ SELECT count() FROM db.events WHERE at >= '2023-02-28 23:00:00';
 
 On a server in UTC this is the last hour of February. On a laptop in Tokyo the same text is
 a moment nine hours earlier, and the query reads ten hours. On a sample of a table of sensor
-readings that ends soon after that hour, it read 121 rows in UTC and 1,309 in Tokyo.
+readings that ends soon after that hour, it read 122 rows in UTC and 1,310 in Tokyo.
 
 `--timezone UTC` makes the trial tables and the queries run as on a server in UTC. Give it
 when the server is in another time zone than your machine and a query compares a
