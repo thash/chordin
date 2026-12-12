@@ -3,7 +3,7 @@ name = "chordin"
 version = "0.1.0"
 edition = "2021"
 description = "Brute-force ORDER BY candidates for a ClickHouse table against a real workload, locally"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/thash/chordin"
 publish = false
 
