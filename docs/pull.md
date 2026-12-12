@@ -151,6 +151,19 @@ every range of the key, whatever the columns hold. N comes from the row count in
 statement: 30,033,202 rows and `--sample-rows 5000000` give N = 6 and 5,006,016 rows. A
 table with fewer rows than `--sample-rows` is taken whole.
 
+No index covers the position of a row, so the server reads the whole table to pick them.
+This is what the statement cost on a ClickHouse Cloud service, from `system.query_log`:
+
+| Rows in the table | Read, uncompressed | Time | CPU time | Memory |
+|---|---|---|---|---|
+| 30,033,202 | 2.6 GiB | 7 s | 7 s | 1.0 GiB |
+| 238,984,011, six narrow columns | 5.6 GiB | 1 s | 9 s | 0.3 GiB |
+| 84,227,581, with long strings | 93 GiB | 33 s | 2 min 50 s | 1.9 GiB |
+| 20,693,971,809 | 668 GiB | 3 min 15 s | 42 min | 1.3 GiB |
+
+A setting of `clickhouse client` after `--` applies to it, `--max_execution_time 1800`
+for example.
+
 ### The queries
 
 A row of [`system.query_log`](https://clickhouse.com/docs/reference/system-tables/query_log)
@@ -224,6 +237,8 @@ its notes.
   so does a server with the stock configuration. A cluster under another name is not
   supported.
 - The table has to be in the MergeTree family. Other tables have no `_part_offset`.
+- Taking the sample reads the whole table once. See [the sample](#the-sample) for what
+  that cost on tables of four sizes.
 - `queries.sql` holds real statements with their constants, and `sample.parquet` holds real
   rows. Check both before you share them.
 - The query log holds what the server has kept. A statement older than the log's `TTL` is
