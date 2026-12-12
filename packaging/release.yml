@@ -20,7 +20,10 @@ jobs:
     # macos-latest is an arm64 runner. The Intel half is cross-compiled on it.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      # Pinned to a commit: a tag can be moved. The build needs no token after this step.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check that the tag matches Cargo.toml
         run: |
@@ -54,7 +57,8 @@ jobs:
 
       - name: Write the Homebrew formula for this release
         run: |
-          sha256=$(awk '{ print $1 }' dist/SHA256SUMS)
+          sha256=$(awk -v f="chordin-$VERSION-universal-apple-darwin.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS)
+          test -n "$sha256"
           sed -e "s/@VERSION@/$VERSION/g" \
               -e "s/@SHA256@/$sha256/" \
               -e '/^#$/,/^# repository as Formula/d' \
