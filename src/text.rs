@@ -4,11 +4,12 @@
 use anyhow::Result;
 
 use crate::report::{
-    analyze, copy_name, copy_sql, factor, human_bytes, human_seconds, pct, projection_sql,
-    table_name, thousands, times_less, Analysis,
+    analyze, copy_name, copy_sql, factor, human_bytes, human_seconds, label_ranges, pct,
+    projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
 };
 use crate::run::Outcome;
 use crate::schema::render_key;
+use crate::sql::printable;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tone {
@@ -174,9 +175,6 @@ enum Change {
     Same,
 }
 
-/// Below this ratio two readings count as the same.
-const NOTICEABLE: f64 = 1.05;
-
 fn change(before: u64, after: u64) -> Change {
     match times_less(before as f64, after as f64) {
         Some(t) if t >= NOTICEABLE => Change::Less(Some(t)),
@@ -215,7 +213,75 @@ fn against_today(rows: u64, today: u64) -> Tone {
 /// Per-query columns are left out of the ranking beyond this many queries.
 const QUERY_COLUMNS_UP_TO: usize = 8;
 
+/// The outcome with every piece of text made safe to print. Names, queries and notes come
+/// from the input files or from a record, and either may be somebody else's: left as it
+/// is, an escape sequence in them could hide or rewrite what the terminal shows, including
+/// the statements the report suggests to run.
+fn printable_copy(outcome: &Outcome) -> Outcome {
+    fn clean(text: &mut String) {
+        if text.chars().any(|c| c.is_control() && c != '\n') {
+            *text = printable(text);
+        }
+    }
+    fn clean_all(texts: &mut [String]) {
+        texts.iter_mut().for_each(clean);
+    }
+    let mut copy = outcome.clone();
+    let run = &mut copy.run;
+    for text in [
+        &mut run.chordin,
+        &mut run.clickhouse,
+        &mut run.started_at,
+        &mut run.schema,
+        &mut run.data,
+        &mut run.queries,
+    ] {
+        clean(text);
+    }
+    clean_all(&mut run.columns);
+    let table = &mut copy.table;
+    for text in [
+        &mut table.database,
+        &mut table.name,
+        &mut table.engine,
+        &mut table.partition_key,
+    ] {
+        clean(text);
+    }
+    clean_all(&mut table.engine_args);
+    clean_all(&mut table.sorting_key);
+    clean_all(&mut table.settings);
+    clean_all(&mut table.notes);
+    for column in &mut table.columns {
+        for text in [
+            &mut column.name,
+            &mut column.type_name,
+            &mut column.default_kind,
+            &mut column.default_expression,
+            &mut column.compression_codec,
+        ] {
+            clean(text);
+        }
+    }
+    for query in &mut copy.queries {
+        clean(&mut query.label);
+        clean(&mut query.sql);
+    }
+    for trial in &mut copy.trials {
+        clean_all(&mut trial.key);
+        for metric in &mut trial.queries {
+            if let Some(error) = &mut metric.error {
+                clean(error);
+            }
+        }
+    }
+    clean_all(&mut copy.current);
+    clean_all(&mut copy.notes);
+    copy
+}
+
 pub fn render(outcome: &Outcome, top: usize, style: Style) -> Result<String> {
+    let outcome = &printable_copy(outcome);
     let a = analyze(outcome)?;
     let mut out = String::new();
     headline(&mut out, outcome, &a, style);
@@ -295,6 +361,7 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
                 outcome.trials.len() - 1
             ),
         );
+        unaffected(out, a, improved);
         return;
     }
     match times_less(today_share, best_share) {
@@ -334,7 +401,11 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     }
     let mut parts = Vec::new();
     if less > 0 {
-        parts.push(format!("{} read less", less));
+        parts.push(format!(
+            "{} {} less",
+            less,
+            if less == 1 { "reads" } else { "read" }
+        ));
     }
     if !more.is_empty() {
         parts.push(format!(
@@ -357,6 +428,8 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
         );
     }
 
+    unaffected(out, a, improved);
+
     let growth = if today.bytes_on_disk > 0 {
         format!(
             " ({:+.0}%)",
@@ -365,15 +438,79 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     } else {
         String::new()
     };
+    // The full table has more similar rows next to each other than a sample of it, and how
+    // many more depends on the ordering: the change measured on a sample does not carry over.
+    let sample = is_sample(outcome);
     prose(
         out,
         &format!(
-            "On disk these rows take {} today and {} under the best ordering{}.",
+            "On disk {} {} today and {} under the best ordering{}.{}",
+            if sample {
+                "the sample takes"
+            } else {
+                "these rows take"
+            },
             human_bytes(today.bytes_on_disk),
             human_bytes(best.bytes_on_disk),
-            growth
+            growth,
+            if sample {
+                " The full table compresses better than a sample of it, by a different amount under each ordering, so its size can change by more or less than this."
+            } else {
+                ""
+            }
         ),
     );
+}
+
+/// Whether the data file holds only part of the table's rows.
+fn is_sample(outcome: &Outcome) -> bool {
+    matches!(outcome.run.table_rows, Some(n) if n > outcome.total_rows)
+}
+
+/// Says which queries no ordering changes, and what the others read without them.
+fn unaffected(out: &mut String, a: &Analysis, improved: bool) {
+    let (some, all) = (a.unaffected.len(), a.queries.len());
+    if some == 0 {
+        return;
+    }
+    if some == all {
+        prose(
+            out,
+            if all == 1 {
+                "The query reads about the same under every ordering tried: a sort key over these columns does not change what it reads."
+            } else {
+                "Every query reads about the same under every ordering tried: a sort key over these columns does not change what they read."
+            },
+        );
+        return;
+    }
+    let mut text = format!(
+        "{} of the {} queries {} about the same under every ordering tried ({}).",
+        some,
+        all,
+        if some == 1 { "reads" } else { "read" },
+        label_ranges(&a.queries, &a.unaffected)
+    );
+    if let Some((today, best)) = a.rest_share {
+        // One query has no average.
+        let (others, of_the_table) = if all - some == 1 {
+            ("The other one reads", "of the table")
+        } else {
+            ("The others read", "of the table on average")
+        };
+        text.push_str(&if improved {
+            format!(
+                " {} {} {} instead of {}.",
+                others,
+                pct(best),
+                of_the_table,
+                pct(today)
+            )
+        } else {
+            format!(" {} {} {}.", others, pct(today), of_the_table)
+        });
+    }
+    prose(out, &text);
 }
 
 fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
@@ -394,7 +531,8 @@ fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     }
     let numbers = header.len();
     let mut rows = vec![header];
-    for query in &a.queries {
+    for (i, query) in a.queries.iter().enumerate() {
+        let any_order = a.unaffected.contains(&i);
         let mut row = vec![
             cell(&query.label, Tone::Bold),
             plain(shorten(&query.filter, 64)),
@@ -414,10 +552,15 @@ fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
             if query.fails_under_best {
                 row.push(cell("failed", Tone::Bad));
                 row.push(cell("counts as the whole table", Tone::Bad));
+            } else if any_order {
+                row.push(cell(pct(query.best_rows as f64 / total), tone));
+                row.push(cell("same under every ordering", Tone::Dim));
             } else {
                 row.push(cell(pct(query.best_rows as f64 / total), tone));
                 row.push(delta.cell());
             }
+        } else if any_order {
+            row.push(cell("same under every ordering", Tone::Dim));
         }
         if a.hints.iter().any(|h| h.query == query.label) {
             row.push(cell("projection candidate", Tone::Today));
@@ -552,7 +695,7 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     let target = if improved {
         prose(
             out,
-            "Build the table again under the best ordering, next to the one you have, and run the queries against it:",
+            "Build the table again under the best ordering, next to the one you have, and time your queries on both. chordin ranks by rows read, and run time does not always follow:",
         );
         sql_block(out, &copy_sql(&outcome.table, &best.key), style);
         copy_name(&outcome.table)
@@ -585,7 +728,31 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
             prose(out, &finding);
         }
     }
-    if let (Some(share), true) = (a.with_projections, statements) {
+    if let (Some(share), Some(bytes), true) =
+        (a.with_projections, a.bytes_with_projections, statements)
+    {
+        // The table with the projections was built: these are its figures.
+        let each: Vec<String> = a
+            .hints
+            .iter()
+            .filter_map(|h| {
+                h.read_share_with_projection
+                    .map(|read| format!("{} {}", h.query, pct(read)))
+            })
+            .collect();
+        prose(
+            out,
+            &format!(
+                "chordin built that table to check. With the {} the queries read {} of the table on average ({}), and {} {} on disk instead of {}.",
+                if a.hints.len() == 1 { "projection" } else { "projections" },
+                pct(share),
+                each.join(", "),
+                if is_sample(outcome) { "the sample takes" } else { "these rows take" },
+                human_bytes(bytes),
+                human_bytes(best.bytes_on_disk)
+            ),
+        );
+    } else if let (Some(share), true) = (a.with_projections, statements) {
         let extra: u64 = a.hints.iter().map(|h| h.better_bytes_on_disk).sum();
         let (it, projection) = if a.hints.len() == 1 {
             ("it", "the projection")
@@ -595,11 +762,12 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
         prose(
             out,
             &format!(
-                "With {} the queries would read about {} of the table on average. That figure is put together from separate trials: chordin did not build {}. Expect it to add about what a table in that order takes, {} for these rows.",
+                "With {} the queries would read about {} of the table on average. That figure is put together from separate trials: chordin did not build {}. Expect it to add about what a table in that order takes, {} for {}.",
                 it,
                 pct(share),
                 projection,
-                human_bytes(extra)
+                human_bytes(extra),
+                if is_sample(outcome) { "the sample" } else { "these rows" }
             ),
         );
     }
@@ -703,6 +871,41 @@ mod tests {
         }
         assert!(!text.contains("(b, c, a)"), "{}", text);
 
+        // When the table with the projection was built, the report gives its figures.
+        let mut built = outcome.clone();
+        let mut trial = built.trials[3].clone();
+        trial.queries[2].read_rows = 10;
+        trial.bytes_on_disk = 23;
+        built.projection_check = Some(crate::run::ProjectionCheck {
+            projections: vec![vec!["a".to_string()]],
+            trial,
+        });
+        let text = render(&built, 10, Style { color: false }).unwrap();
+        for expected in [
+            "chordin built that table to check. With the projection the queries read 7.7% of the table",
+            "average (q3 1.0%), and these rows take 23 B on disk instead of 13 B.",
+        ] {
+            assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
+        }
+        assert!(!text.contains("separate trials"), "{}", text);
+
+        // The same run on a sample: its sizes are not those of the full table.
+        let mut sampled = outcome.clone();
+        sampled.run.table_rows = Some(sampled.total_rows * 20);
+        let text = render(&sampled, 10, Style { color: false }).unwrap();
+        assert!(
+            text.contains(
+                "On disk the sample takes 10 B today and 13 B under the best ordering (+30%)."
+            ),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("size can change by more or less than this."),
+            "{}",
+            text
+        );
+
         let colored = render(&outcome, 10, Style { color: true }).unwrap();
         assert!(
             colored.contains("\x1b[1;32m1.6× less\x1b[0m"),
@@ -729,6 +932,82 @@ mod tests {
         );
         assert!(!text.contains("best "), "{}", text);
         assert!(!text.contains("\nnext\n"), "{}", text);
+    }
+
+    #[test]
+    fn says_which_queries_no_ordering_changes() {
+        let queries = [
+            "SELECT count() FROM d.t",
+            "SELECT count() FROM d.t WHERE b = 1",
+            "SELECT sum(c) FROM d.t",
+            "SELECT count() FROM d.t WHERE a = 1",
+        ];
+        let better = crate::report::tests::outcome(
+            &queries,
+            &[
+                (&["a"], &[1, 1000, 1000, 500], 10),
+                (&[], &[1, 1000, 1000, 1000], 10),
+                (&["b"], &[1, 10, 1000, 1000], 10),
+            ],
+        );
+        let text = render(&better, 10, Style { color: false }).unwrap();
+        for expected in [
+            "2 of the 4 queries read about the same under every ordering tried (q1, q3). The others read",
+            "51% of the table on average instead of 75%.",
+            "q3  SELECT sum(c) FROM d.t    100%  →   100%  same under every ordering",
+        ] {
+            assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
+        }
+
+        let fine = crate::report::tests::outcome(
+            &queries,
+            &[
+                (&["a"], &[1, 1000, 1000, 10], 10),
+                (&[], &[1, 1000, 1000, 1000], 10),
+            ],
+        );
+        let text = render(&fine, 10, Style { color: false }).unwrap();
+        for expected in [
+            "3 of the 4 queries read about the same under every ordering tried (q1–q3). The other one",
+            "reads 1.0% of the table.",
+            "q2  WHERE b = 1               100%  same under every ordering",
+        ] {
+            assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
+        }
+    }
+
+    #[test]
+    fn escape_sequences_in_the_inputs_are_not_printed() {
+        let mut outcome = crate::report::tests::outcome(
+            &["SELECT count() FROM d.t WHERE b = '\x1b[8mhidden\x1b[0m'"],
+            &[(&["a"], &[1000], 10), (&["b\x1b]0;title\x07"], &[10], 10)],
+        );
+        outcome.table.name = "t\x1b[2J".to_string();
+        outcome
+            .notes
+            .push("a note\x1b[1A\rover the line above".to_string());
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(
+            !text.contains(['\x1b', '\x07', '\r']),
+            "control characters in:\n{:?}",
+            text
+        );
+        assert!(
+            text.contains("ORDER BY (b\u{fffd}]0;title\u{fffd})"),
+            "{}",
+            text
+        );
+        // With color on, the only escape sequences are the report's own.
+        let colored = render(&outcome, 10, Style { color: true }).unwrap();
+        let own = ["1", "2", "31", "32", "33", "36", "1;32", "0"];
+        for piece in colored.split('\x1b').skip(1) {
+            let code = piece.strip_prefix('[').and_then(|p| p.split_once('m'));
+            assert!(
+                code.is_some_and(|(c, _)| own.contains(&c)),
+                "foreign escape sequence before {:?}",
+                piece
+            );
+        }
     }
 
     #[test]

@@ -39,6 +39,23 @@ pub fn count_range(n: usize, from: usize, to: usize) -> u64 {
     (from..=to).fold(0u64, |acc, len| acc.saturating_add(count(n, len)))
 }
 
+/// True when the key has an expression that is computed only from columns standing before
+/// it: `toDate(ts)` after `ts`. Rows that agree on those columns agree on the expression,
+/// so it changes nothing about the order of the rows, and the table is the one the key
+/// without it gives.
+///
+/// `sources` lists, for each expression among the candidates, the columns it is computed
+/// from.
+pub fn has_idle_expression(key: &[String], sources: &[(String, Vec<String>)]) -> bool {
+    key.iter().enumerate().any(|(at, expr)| {
+        sources.iter().any(|(candidate, columns)| {
+            candidate == expr
+                && !columns.is_empty()
+                && columns.iter().all(|c| key[..at].contains(c))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +71,22 @@ mod tests {
         assert_eq!(all[0], ["a", "b"]);
         assert_eq!(all[5], ["c", "b"]);
         assert!(permutations(&atoms(&["a"]), 2).is_empty());
+    }
+
+    #[test]
+    fn an_expression_after_its_columns_adds_nothing() {
+        let sources = vec![
+            ("toDate(ts)".to_string(), atoms(&["ts"])),
+            ("a + b".to_string(), atoms(&["a", "b"])),
+        ];
+        let idle = |key: &[&str]| has_idle_expression(&atoms(key), &sources);
+        assert!(idle(&["ts", "toDate(ts)"]));
+        assert!(idle(&["ts", "kind", "toDate(ts)"]));
+        assert!(idle(&["b", "a", "a + b"]));
+        // The day first and the timestamp after it is the usual way to write such a key.
+        assert!(!idle(&["toDate(ts)", "ts"]));
+        assert!(!idle(&["a", "a + b", "b"]));
+        assert!(!idle(&["kind", "toDate(ts)"]));
     }
 
     #[test]

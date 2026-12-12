@@ -24,6 +24,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Build the table once per candidate ORDER BY, run the queries, rank the candidates
+    ///
+    /// The CREATE TABLE statement and the queries run in clickhouse local with your
+    /// permissions, and SQL can read and write files. Read a schema or queries file that
+    /// someone else wrote before you use it.
     Try(TryArgs),
     /// Print the report of an earlier run from its record, without running anything
     Show(ShowArgs),
@@ -61,13 +65,18 @@ struct ShowArgs {
     #[arg(long, default_value_t = 10, value_name = "N")]
     top: usize,
 
+    /// Print the record instead of the report, with its summary worked out again from the
+    /// trials by this version of chordin
+    #[arg(long)]
+    json: bool,
+
     #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
     color: Color,
 }
 
 #[derive(Args)]
 struct TryArgs {
-    /// SQL file holding the CREATE TABLE statement (its other statements are not run)
+    /// SQL file with the CREATE TABLE statement; chordin runs that statement and no other
     #[arg(long, value_name = "FILE")]
     schema: PathBuf,
 
@@ -94,7 +103,8 @@ struct TryArgs {
     #[arg(long, default_value_t = 3, value_name = "N")]
     depth: usize,
 
-    /// Upper bound for the multi-column orderings; the depth is reduced to stay below it
+    /// Upper bound for the multi-column orderings. When every ordering up to --depth
+    /// does not fit, each length is grown from the best orderings one column shorter
     #[arg(long, default_value_t = 400, value_name = "N")]
     max_trials: u64,
 
@@ -124,12 +134,12 @@ struct TryArgs {
     #[arg(long, value_enum, default_value_t = Color::Auto, value_name = "WHEN")]
     color: Color,
 
-    /// Where the trial tables are built. Default: a directory under the system temp dir,
-    /// removed at the end
+    /// Build the trial tables in a new directory under DIR instead of the system temp
+    /// directory. The new directory is removed at the end
     #[arg(long, value_name = "DIR")]
     work_dir: Option<PathBuf>,
 
-    /// Keep every trial's data directory and scripts
+    /// Keep the directory of the run: every trial table and the scripts that built it
     #[arg(long)]
     keep: bool,
 
@@ -157,9 +167,10 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("chordin: {}", error);
+            // An error can quote the input files and what clickhouse-local printed.
+            eprintln!("chordin: {}", sql::printable(&error.to_string()));
             for cause in error.chain().skip(1) {
-                eprintln!("  {}", cause);
+                eprintln!("  {}", sql::printable(&cause.to_string()));
             }
             ExitCode::FAILURE
         }
@@ -184,7 +195,11 @@ fn show_command(args: ShowArgs) -> Result<()> {
         .with_context(|| format!("could not read {}", args.record.display()))?;
     let outcome =
         record::read(&text).with_context(|| format!("could not use {}", args.record.display()))?;
-    print!("{}", text::render(&outcome, args.top, args.color.style())?);
+    if args.json {
+        print!("{}", record::write(&outcome)?);
+    } else {
+        print!("{}", text::render(&outcome, args.top, args.color.style())?);
+    }
     Ok(())
 }
 

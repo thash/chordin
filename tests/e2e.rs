@@ -69,7 +69,11 @@ impl Fixture {
     }
 
     fn try_orderings(&self, schema: &Path, queries: &Path, table_rows: Option<u64>) -> Outcome {
-        let opts = TryOptions {
+        try_orderings(&self.options(schema, queries, table_rows)).unwrap()
+    }
+
+    fn options(&self, schema: &Path, queries: &Path, table_rows: Option<u64>) -> TryOptions {
+        TryOptions {
             schema: schema.to_path_buf(),
             data: self.dir.join("sample.parquet"),
             queries: queries.to_path_buf(),
@@ -83,8 +87,7 @@ impl Fixture {
             keep: false,
             clickhouse: self.bin.clone(),
             quiet: true,
-        };
-        try_orderings(&opts).unwrap()
+        }
     }
 }
 
@@ -273,4 +276,233 @@ fn shrinks_granules_when_the_data_is_a_sample() {
     assert_eq!(best.key[0], "tenant", "best ordering: {:?}", best.key);
     let best_share = report::score(best, &outcome.queries, outcome.total_rows);
     assert!(best_share < 0.01, "best ordering reads {}", best_share);
+}
+
+const PLAIN_SCHEMA: &str = "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\
+     ENGINE = MergeTree ORDER BY id;\n";
+
+#[test]
+fn works_in_a_directory_of_its_own() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("work-dir", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    let queries = fixture.write("queries.sql", QUERIES);
+
+    // The directory given as --work-dir holds files with the names chordin uses itself.
+    let work = fixture.dir.join("work");
+    std::fs::create_dir_all(work.join("schema")).unwrap();
+    std::fs::create_dir_all(work.join("t0001")).unwrap();
+    let mine = [
+        work.join("schema.sql"),
+        work.join("schema").join("mine.txt"),
+        work.join("t0001").join("mine.txt"),
+        work.join("t0002.sql"),
+        work.join("clickhouse-local.xml"),
+    ];
+    for file in &mine {
+        std::fs::write(file, "mine").unwrap();
+    }
+
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    assert!(outcome.work_dir.is_none());
+    for file in &mine {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "mine", "{:?}", file);
+    }
+    // Nothing of the run is left next to them.
+    assert_eq!(std::fs::read_dir(&work).unwrap().count(), 5);
+
+    // With --keep the run's directory stays: a new one, for this user only.
+    opts.keep = true;
+    let kept = try_orderings(&opts).unwrap().work_dir.unwrap();
+    assert_eq!(kept.parent(), Some(work.as_path()));
+    assert!(kept.join("t0001").is_dir(), "{:?}", kept);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn grows_the_search_when_it_cannot_try_everything() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("grow", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    let queries = fixture.write(
+        "queries.sql",
+        "SELECT count() FROM shop.events WHERE tenant = 42 AND day = '2024-03-01' AND kind = 'buy';\n\
+         SELECT count() FROM shop.events WHERE kind = 'refund' AND day = '2024-03-01';\n\
+         SELECT sum(value) FROM shop.events;\n",
+    );
+    // tenant, day and kind give 6 pairs and 6 triples. Eight trials are not enough for
+    // all twelve, so the pairs start from the best single column and the triples from the
+    // best pairs.
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.max_trials = 8;
+    let outcome = try_orderings(&opts).unwrap();
+    let of_length = |n: usize| outcome.trials.iter().filter(|t| t.key.len() == n).count();
+    assert_eq!((of_length(2), of_length(3)), (4, 4), "{:?}", outcome.notes);
+    assert!(
+        outcome.notes.iter().any(|n| n
+            .contains("3 columns give 12 orderings of 2 to 3 columns, more than --max-trials 8")
+            && n.contains(
+                "the best 2 of 1 column gave 4 of 2, the best 4 of 2 columns gave 4 of 3"
+            )),
+        "{:?}",
+        outcome.notes
+    );
+    // The query without a filter reads the whole table whatever the order.
+    let a = report::analyze(&outcome).unwrap();
+    assert_eq!(a.unaffected, [2]);
+    let written = record::write(&outcome).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["summary"]["unaffected_queries"][0], "q3");
+}
+
+#[test]
+fn a_partition_per_day_loads_in_one_insert() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("partitions", bin);
+    // 365 partitions: more than an INSERT block may touch by default.
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\
+         ENGINE = MergeTree PARTITION BY day ORDER BY id;\n",
+    );
+    let queries = fixture.write("queries.sql", QUERIES);
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    // One part per day in every trial, and no merge was needed to get there.
+    assert_eq!(outcome.trials.len(), 3);
+    assert!(outcome
+        .trials
+        .iter()
+        .all(|t| t.rows == 300_000 && t.parts == 365));
+}
+
+#[test]
+fn says_when_a_query_reads_the_table_more_than_once() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("twice", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    // q1 scans the table in the subquery and again outside it. q2 reads it once.
+    let queries = fixture.write(
+        "queries.sql",
+        "SELECT count() FROM shop.events WHERE value > (SELECT avg(value) FROM shop.events WHERE kind != 'buy');\n\
+         SELECT count(), sum(value) FROM shop.events WHERE tenant = 42;\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    let twice: Vec<&String> = outcome
+        .notes
+        .iter()
+        .filter(|n| n.contains("more than once"))
+        .collect();
+    assert_eq!(twice.len(), 1, "{:?}", outcome.notes);
+    assert!(
+        twice[0].starts_with("q1 reads some rows more than once"),
+        "{}",
+        twice[0]
+    );
+    let no_key = outcome.trials.iter().find(|t| t.key.is_empty()).unwrap();
+    assert_eq!(no_key.queries[0].read_rows, 600_000);
+}
+
+/// Two queries by tenant and one lookup by id. The best ordering starts with `tenant` and
+/// leaves the lookup reading the whole table: a projection candidate.
+const LOOKUP_QUERIES: &str = "\
+SELECT count(), sum(value) FROM shop.events WHERE tenant = 42;
+SELECT kind, avg(value) FROM shop.events WHERE tenant = 7 GROUP BY kind;
+SELECT value FROM shop.events WHERE id = 123456";
+
+#[test]
+fn builds_the_projection_it_proposes() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("projection", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    let queries = fixture.write("queries.sql", &format!("{};\n", LOOKUP_QUERIES));
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string(), "id".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+
+    let a = report::analyze(&outcome).unwrap();
+    let best = &outcome.trials[a.best];
+    assert_eq!(best.key, ["tenant"]);
+    // The table was built once more, ordered by tenant with a projection ordered by id,
+    // and the lookup read a granule or two of the projection.
+    let check = outcome
+        .projection_check
+        .as_ref()
+        .expect("no projection check");
+    assert_eq!(check.projections, [["id"]]);
+    assert_eq!(check.trial.key, ["tenant"]);
+    assert_eq!(check.trial.rows, 300_000);
+    assert_eq!(a.hints.len(), 1, "{:?}", outcome.notes);
+    assert_eq!(a.hints[0].query, "q3");
+    let with = a.hints[0].read_share_with_projection.unwrap();
+    assert!(with < 0.1, "q3 reads {} with the projection", with);
+    assert!(a.projections_measured);
+    assert!(a.bytes_with_projections.unwrap() > best.bytes_on_disk);
+    // The other two queries read what they read without the projection.
+    for i in 0..2 {
+        assert_eq!(check.trial.queries[i].read_rows, best.queries[i].read_rows);
+    }
+
+    let report = text::render(&outcome, 5, Style { color: false }).unwrap();
+    assert!(
+        report.contains("chordin built that table to check."),
+        "{}",
+        report
+    );
+    assert!(!report.contains("separate trials"), "{}", report);
+    let written = record::write(&outcome).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["projection_trial"]["projections"][0][0], "id");
+    let again = record::read(&written).unwrap();
+    assert_eq!(record::write(&again).unwrap(), written);
+}
+
+#[test]
+fn drops_a_projection_clickhouse_does_not_use() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("unused", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    // The lookup sorts by the leading column of the best ordering. ClickHouse 26.11 then
+    // reads the table in key order and leaves the projection alone. Whichever way a
+    // version decides, the report must say what was measured.
+    let queries = fixture.write(
+        "queries.sql",
+        &format!("{} ORDER BY tenant DESC;\n", LOOKUP_QUERIES),
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string(), "id".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+
+    let a = report::analyze(&outcome).unwrap();
+    let check = outcome
+        .projection_check
+        .as_ref()
+        .expect("no projection check");
+    let with = check.trial.queries[2].read_rows as f64 / 300_000.0;
+    let dropped = outcome
+        .notes
+        .iter()
+        .any(|n| n.starts_with("q3: a projection sorted by (id) was built"));
+    let report = text::render(&outcome, 5, Style { color: false }).unwrap();
+    if with > 0.25 {
+        assert!(a.hints.is_empty(), "{:?}", a.hints);
+        assert!(dropped, "{:?}", outcome.notes);
+        assert!(!report.contains("ADD PROJECTION"), "{}", report);
+        assert_eq!(a.with_projections, None);
+    } else {
+        assert_eq!(a.hints.len(), 1);
+        assert!(!dropped, "{:?}", outcome.notes);
+        assert!(report.contains("ADD PROJECTION by_id"), "{}", report);
+    }
+    assert!(!report.contains("separate trials"), "{}", report);
 }

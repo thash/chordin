@@ -1,16 +1,14 @@
 //! Ranking the trials and working out what there is to say about them. The human report
 //! (`text`) and the record (`record`) both print what [`analyze`] returns.
 
-use std::cmp::Ordering;
-
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 
-use crate::run::Outcome;
+use crate::run::{Outcome, ProjectionCheck};
 use crate::schema::{render_key, Table};
 use crate::sql;
 use crate::trial::Trial;
-use crate::workload::{first_line, Query};
+use crate::workload::Query;
 
 /// Share of the table the workload reads under this ordering: rows read per query, weighted,
 /// over the rows of the table. 0.03 means the average query reads 3% of the table.
@@ -62,11 +60,10 @@ pub fn ranking(outcome: &Outcome) -> Vec<usize> {
         let (left, right) = (&outcome.trials[a], &outcome.trials[b]);
         printed(scores[a])
             .0
-            .partial_cmp(&printed(scores[b]).0)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&printed(scores[b]).0)
             .then(left.key.len().cmp(&right.key.len()))
             .then(left.bytes_on_disk.cmp(&right.bytes_on_disk))
-            .then(scores[a].partial_cmp(&scores[b]).unwrap_or(Ordering::Equal))
+            .then(scores[a].total_cmp(&scores[b]))
     });
     order
 }
@@ -93,6 +90,8 @@ pub struct Hint {
     /// Size of the trial table sorted by `better_order_by`: about what a projection in
     /// that order adds to the table.
     pub better_bytes_on_disk: u64,
+    /// What the query read on the table that was built with the projection, when one was.
+    pub read_share_with_projection: Option<f64>,
 }
 
 /// A query qualifies when the best ordering still reads at least this share of the table...
@@ -101,6 +100,8 @@ const EXPENSIVE_FROM: f64 = 0.5;
 const MUCH_BETTER: f64 = 0.25;
 /// An ordering reading up to this multiple of the least read counts as just as good.
 const CLOSE_TO_LEAST: f64 = 1.1;
+/// Below this ratio two readings count as the same.
+pub const NOTICEABLE: f64 = 1.05;
 
 pub fn hints(outcome: &Outcome, order: &[usize]) -> Vec<Hint> {
     let Some(&best) = order.first() else {
@@ -114,13 +115,23 @@ pub fn hints(outcome: &Outcome, order: &[usize]) -> Vec<Hint> {
         if under_best < EXPENSIVE_FROM {
             continue;
         }
-        let Some(least) = order.iter().map(|&t| read(t)).min() else {
+        // ClickHouse picks a projection when its index selects fewer granules. An ordering
+        // under which the query reads little because it reads in key order and a LIMIT
+        // stops it early selects as many granules as before, and its projection would
+        // go unused: only orderings whose index does the work count here.
+        let marks = |t: usize| outcome.trials[t].queries[i].marks as f64;
+        let by_index: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&t| marks(t) <= marks(best) * MUCH_BETTER)
+            .collect();
+        let Some(least) = by_index.iter().map(|&t| read(t)).min() else {
             continue;
         };
-        // The shortest key that comes close to the least any ordering reads for this query;
+        // The shortest key that comes close to the least any of them reads for this query;
         // among keys of the same length, the one that ranks better overall.
         let close = least as f64 * CLOSE_TO_LEAST;
-        let alone = order
+        let alone = by_index
             .iter()
             .copied()
             .filter(|&t| (read(t) as f64) <= close)
@@ -134,10 +145,29 @@ pub fn hints(outcome: &Outcome, order: &[usize]) -> Vec<Hint> {
                 better_order_by: outcome.trials[alone].key.clone(),
                 read_share_under_better: under_alone,
                 better_bytes_on_disk: outcome.trials[alone].bytes_on_disk,
+                read_share_with_projection: None,
             });
         }
     }
     out
+}
+
+/// The share of the table the query of `hint` read on the table built with its projection.
+/// None when that table has no such projection, or when the query still reads more than
+/// [`MUCH_BETTER`] of what it reads under the best ordering: ClickHouse did not take the
+/// projection for it.
+pub fn read_with_projection(
+    outcome: &Outcome,
+    check: &ProjectionCheck,
+    hint: &Hint,
+) -> Option<f64> {
+    if !check.projections.contains(&hint.better_order_by) {
+        return None;
+    }
+    let query = outcome.queries.iter().position(|q| q.label == hint.query)?;
+    let metric = check.trial.queries.get(query)?;
+    let share = metric.charged_rows(outcome.total_rows) as f64 / outcome.total_rows as f64;
+    (share <= hint.read_share_under_best * MUCH_BETTER).then_some(share)
 }
 
 /// 0.0312 -> "3.1%".
@@ -189,11 +219,26 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// What a query is called in the tables: its WHERE clause, the WHERE clause of its first
+/// subquery when it has none of its own, or else its beginning.
+fn query_label(sql: &str) -> String {
+    const LONGEST: usize = 200;
+    let label = sql::filter_clause(sql)
+        .or_else(|| sql::subquery_filter_clause(sql).map(|inner| format!("(… {})", inner)))
+        .unwrap_or_else(|| sql::squeeze(sql));
+    if label.chars().count() > LONGEST {
+        let cut: String = label.chars().take(LONGEST - 1).collect();
+        format!("{}…", cut)
+    } else {
+        label
+    }
+}
+
 /// One query, today and under the best ordering.
 #[derive(Debug, Clone)]
 pub struct QueryChange {
     pub label: String,
-    /// The query's WHERE clause, or its first line when it has none.
+    /// See [`query_label`].
     pub filter: String,
     pub weight: f64,
     /// Rows read under the ordering the table has today.
@@ -221,10 +266,21 @@ pub struct Analysis {
     pub no_key: Option<usize>,
     pub queries: Vec<QueryChange>,
     pub hints: Vec<Hint>,
-    /// The read share under the best ordering if every query with a projection candidate
-    /// read what it reads under that candidate's ordering. Put together from separate
-    /// trials: no table with the projections was built.
+    /// The read share under the best ordering with the projections of `hints` in place.
+    /// Measured when the run built that table (`projections_measured`). Otherwise put
+    /// together from separate trials: every query with a projection candidate is taken to
+    /// read what it reads under that candidate's ordering.
     pub with_projections: Option<f64>,
+    pub projections_measured: bool,
+    /// Size of the table with the projections, when it was built.
+    pub bytes_with_projections: Option<u64>,
+    /// Indexes of the queries no ordering changes: the most any ordering tried reads is
+    /// within [`NOTICEABLE`] of the least. A query without a filter is one, and so is a
+    /// query ClickHouse answers from the statistics it keeps for every part.
+    pub unaffected: Vec<usize>,
+    /// The read share over the other queries, under the current and under the best
+    /// ordering. None when no query is unaffected, or all of them are.
+    pub rest_share: Option<(f64, f64)>,
 }
 
 impl Analysis {
@@ -274,7 +330,7 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
                 .unwrap_or(best);
             QueryChange {
                 label: query.label.clone(),
-                filter: sql::filter_clause(&query.sql).unwrap_or_else(|| first_line(&query.sql)),
+                filter: query_label(&query.sql),
                 weight: query.weight,
                 current_rows: read(current),
                 best_rows: read(best),
@@ -285,22 +341,70 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
         })
         .collect();
 
-    let hints = hints(outcome, &order);
-    let with_projections = (!hints.is_empty() && total > 0).then(|| {
-        let weights: f64 = queries.iter().map(|q| q.weight).sum();
-        let read: f64 = queries
-            .iter()
-            .map(|q| {
-                let share = hints
-                    .iter()
-                    .find(|h| h.query == q.label)
-                    .map(|h| h.read_share_under_better)
-                    .unwrap_or(q.best_rows as f64 / total as f64);
-                q.weight * share
+    let candidates = hints(outcome, &order);
+    // With a table that has the projections, only those ClickHouse took are proposed, and
+    // the figures are the ones measured on it.
+    let check = outcome.projection_check.as_ref();
+    let hints: Vec<Hint> = match check {
+        None => candidates,
+        Some(check) => candidates
+            .into_iter()
+            .filter_map(|mut hint| {
+                let share = read_with_projection(outcome, check, &hint)?;
+                hint.read_share_with_projection = Some(share);
+                Some(hint)
             })
-            .sum();
-        read / weights
+            .collect(),
+    };
+    let measured = check.filter(|_| !hints.is_empty());
+    let with_projections = (!hints.is_empty() && total > 0).then(|| match measured {
+        Some(check) => score(&check.trial, &outcome.queries, total),
+        None => {
+            let weights: f64 = queries.iter().map(|q| q.weight).sum();
+            let read: f64 = queries
+                .iter()
+                .map(|q| {
+                    let share = hints
+                        .iter()
+                        .find(|h| h.query == q.label)
+                        .map(|h| h.read_share_under_better)
+                        .unwrap_or(q.best_rows as f64 / total as f64);
+                    q.weight * share
+                })
+                .sum();
+            read / weights
+        }
     });
+
+    let unaffected: Vec<usize> = if outcome.trials.len() < 2 {
+        Vec::new()
+    } else {
+        (0..queries.len())
+            .filter(|&i| {
+                let rows = outcome
+                    .trials
+                    .iter()
+                    .map(|t| t.queries[i].charged_rows(total));
+                let least = rows.clone().min().unwrap_or(0);
+                let most = rows.max().unwrap_or(0);
+                most as f64 <= least as f64 * NOTICEABLE
+            })
+            .collect()
+    };
+    let rest_share = (!unaffected.is_empty() && unaffected.len() < queries.len() && total > 0)
+        .then(|| {
+            let share = |rows: fn(&QueryChange) -> u64| {
+                let (mut read, mut weights) = (0.0, 0.0);
+                for (i, query) in queries.iter().enumerate() {
+                    if !unaffected.contains(&i) {
+                        read += query.weight * rows(query) as f64;
+                        weights += query.weight;
+                    }
+                }
+                read / (weights * total as f64)
+            };
+            (share(|q| q.current_rows), share(|q| q.best_rows))
+        });
 
     Ok(Analysis {
         order,
@@ -312,7 +416,31 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
         queries,
         hints,
         with_projections,
+        projections_measured: measured.is_some(),
+        bytes_with_projections: measured.map(|check| check.trial.bytes_on_disk),
+        unaffected,
+        rest_share,
     })
+}
+
+/// `q1–q4, q7, q30` for the queries at these indexes: runs of neighbours are joined.
+pub fn label_ranges(queries: &[QueryChange], indexes: &[usize]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < indexes.len() {
+        let mut end = at;
+        while end + 1 < indexes.len() && indexes[end + 1] == indexes[end] + 1 {
+            end += 1;
+        }
+        let (first, last) = (&queries[indexes[at]].label, &queries[indexes[end]].label);
+        parts.push(match end - at {
+            0 => first.clone(),
+            1 => format!("{}, {}", first, last),
+            _ => format!("{}–{}", first, last),
+        });
+        at = end + 1;
+    }
+    parts.join(", ")
 }
 
 /// How many times less (above 1) or more (below 1) `after` is than `before`. None when the
@@ -502,6 +630,7 @@ pub(crate) mod tests {
             notes: Vec::new(),
             seconds: 2.0,
             work_dir: None,
+            projection_check: None,
         }
     }
 
@@ -561,9 +690,79 @@ pub(crate) mod tests {
         assert_eq!(a.hints[0].query, "q3");
         assert_eq!(a.hints[0].better_order_by, ["a"]);
         assert_eq!(a.hints[0].better_bytes_on_disk, 10);
-        // (20 + 200 + 10) rows of 3 x 1,000.
+        assert_eq!(a.hints[0].read_share_with_projection, None);
+        // (20 + 200 + 10) rows of 3 x 1,000, put together from the trials.
         let with = a.with_projections.unwrap();
         assert!((with - 0.230 / 3.0).abs() < 1e-9, "{}", with);
+        assert!(!a.projections_measured);
+
+        // The table was built with the projection and q3 read 12 rows on it: the figures
+        // are the measured ones.
+        let check = |q3_rows: u64| ProjectionCheck {
+            projections: vec![vec!["a".to_string()]],
+            trial: {
+                let mut trial = outcome.trials[4].clone();
+                trial.queries[2].read_rows = q3_rows;
+                trial.bytes_on_disk = 23;
+                trial
+            },
+        };
+        let mut built = outcome.clone();
+        built.projection_check = Some(check(12));
+        let a = analyze(&built).unwrap();
+        assert_eq!(a.hints.len(), 1);
+        assert_eq!(a.hints[0].read_share_with_projection, Some(0.012));
+        assert!(a.projections_measured);
+        assert_eq!(a.bytes_with_projections, Some(23));
+        let with = a.with_projections.unwrap();
+        assert!((with - 0.232 / 3.0).abs() < 1e-9, "{}", with);
+        // ClickHouse did not take the projection: q3 still reads the whole table with it.
+        built.projection_check = Some(check(1000));
+        let a = analyze(&built).unwrap();
+        assert!(a.hints.is_empty(), "{:?}", a.hints);
+        assert_eq!(a.with_projections, None);
+        assert!(!a.projections_measured);
+
+        // The same rows read, but under (a) the index selects every granule for q3: the
+        // query reads in key order and its LIMIT stops it. A projection would not be used.
+        let mut stops_early = outcome.clone();
+        stops_early.trials[0].queries[2].marks = 10;
+        let a = analyze(&stops_early).unwrap();
+        assert!(a.hints.is_empty(), "{:?}", a.hints);
+        assert_eq!(a.with_projections, None);
+    }
+
+    #[test]
+    fn queries_no_ordering_changes_are_set_apart() {
+        let outcome = outcome(
+            &[
+                "SELECT count() FROM d.t",
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT sum(c) FROM d.t",
+                "SELECT max(c) FROM d.t",
+                "SELECT count() FROM d.t WHERE a = 1",
+                "SELECT c FROM d.t LIMIT 1",
+            ],
+            &[
+                (&["a"], &[1, 1000, 1000, 1000, 10, 20], 10),
+                (&[], &[1, 1000, 1000, 1000, 1000, 20], 10),
+                (&["b"], &[1, 5, 1000, 1000, 1000, 21], 10),
+            ],
+        );
+        let a = analyze(&outcome).unwrap();
+        assert_eq!(outcome.trials[a.best].key, ["b"]);
+        // q1 is answered without reading, q3 and q4 scan the table whatever its order, and
+        // q6 stops after the first granule. q2 and q5 depend on the key.
+        assert_eq!(a.unaffected, [0, 2, 3, 5]);
+        assert_eq!(label_ranges(&a.queries, &a.unaffected), "q1, q3, q4, q6");
+        assert_eq!(label_ranges(&a.queries, &[0, 1, 2, 4]), "q1–q3, q5");
+        // Today q2 and q5 read (1000 + 10) of 2 x 1,000 rows, under (b) (5 + 1000).
+        let (today, best) = a.rest_share.unwrap();
+        assert!((today - 0.505).abs() < 1e-9 && (best - 0.5025).abs() < 1e-9);
+
+        // With one ordering there is nothing to compare.
+        let single = super::tests::outcome(&ONE_QUERY, &[(&["a"], &[500], 10)]);
+        assert!(analyze(&single).unwrap().unaffected.is_empty());
     }
 
     #[test]

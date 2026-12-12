@@ -4,11 +4,11 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::local::Local;
-use crate::report::{pct, score};
+use crate::report::{self, pct, score};
 use crate::schema::{render_key, Table};
 use crate::search;
 use crate::sql;
@@ -27,7 +27,9 @@ pub struct TryOptions {
     pub runs: usize,
     /// Rows in the real table, when the data file is a sample of it.
     pub table_rows: Option<u64>,
+    /// Where the directory of the run is created. None: the system temp directory.
     pub work_dir: Option<PathBuf>,
+    /// Leave the directory of the run in place.
     pub keep: bool,
     pub clickhouse: PathBuf,
     pub quiet: bool,
@@ -56,6 +58,7 @@ pub struct RunInfo {
     pub granule_rows: u64,
 }
 
+#[derive(Clone)]
 pub struct Outcome {
     pub run: RunInfo,
     pub table: Table,
@@ -71,28 +74,84 @@ pub struct Outcome {
     pub seconds: f64,
     /// The work directory, when it is still there after the run.
     pub work_dir: Option<PathBuf>,
+    /// Present when the best ordering left a query to a projection: see [`ProjectionCheck`].
+    pub projection_check: Option<ProjectionCheck>,
+}
+
+/// The table under the best ordering, built once more with the projections the report
+/// would propose, and what the queries read on it. A projection is only proposed when
+/// ClickHouse read its query from it here.
+#[derive(Debug, Clone)]
+pub struct ProjectionCheck {
+    /// The sort order of each projection in that table.
+    pub projections: Vec<Vec<String>>,
+    /// `key` is the best ordering.
+    pub trial: Trial,
 }
 
 /// A single-column key counts as pruning when some query reads at most this share of what
 /// it reads with no key at all.
 const PRUNES_BELOW: f64 = 0.9;
 
+/// From this multiple of the table's rows on, a share prints as 101% or more.
+const PRINTS_ABOVE_ALL: f64 = 1.005;
+
 pub fn try_orderings(opts: &TryOptions) -> Result<Outcome> {
     let started = Instant::now();
-    let (work, temporary) = match &opts.work_dir {
-        Some(dir) => (dir.clone(), false),
-        None => (
-            std::env::temp_dir().join(format!("chordin-{}", std::process::id())),
-            true,
-        ),
+    let parent = match &opts.work_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("could not create {}", dir.display()))?;
+            dir.clone()
+        }
+        None => std::env::temp_dir(),
     };
+    let work = fresh_dir(&parent)?;
     let mut result = explore(opts, &work, started);
-    if temporary && !opts.keep {
+    if !opts.keep {
         let _ = std::fs::remove_dir_all(&work);
     } else if let Ok(outcome) = &mut result {
         outcome.work_dir = Some(work);
+    } else {
+        eprintln!("work directory left in place: {}", work.display());
     }
     result
+}
+
+/// Makes the directory of this run inside `parent`: a new one, for this user only.
+///
+/// Everything chordin writes, and everything it deletes, is inside it. Creating it fails
+/// when the name is taken, by a link as much as by a directory, so a run never works in a
+/// place somebody else prepared and never touches files that were there before.
+fn fresh_dir(parent: &Path) -> Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16 {
+        let name = format!(
+            "chordin-{}-{:012x}",
+            std::process::id(),
+            (stamp + attempt) & 0xffff_ffff_ffff
+        );
+        let dir = parent.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not create a work directory in {}", parent.display())
+                })
+            }
+        }
+    }
+    bail!("could not create a work directory in {}", parent.display())
 }
 
 /// How the run reports on stderr while it works.
@@ -120,6 +179,7 @@ const LIVE_WIDTH: usize = 96;
 
 impl Runner<'_> {
     fn say(&self, message: &str) {
+        let message = &sql::printable(message);
         match self.progress {
             Progress::Quiet => {}
             Progress::Lines => eprintln!("{}", message),
@@ -147,6 +207,7 @@ impl Runner<'_> {
                 self.trials.iter().map(|t| t.seconds).sum::<f64>() / self.trials.len() as f64;
             line.push_str(&format!("  ·  {}", time_left(mean * (left + 1) as f64)));
         }
+        let mut line = sql::printable(&line).replace('\n', " ");
         if line.chars().count() > LIVE_WIDTH {
             line = line.chars().take(LIVE_WIDTH - 1).collect();
             line.push('…');
@@ -166,7 +227,7 @@ impl Runner<'_> {
                 position,
                 pct(share),
                 trial.seconds,
-                render_key(&trial.key)
+                sql::printable(&render_key(&trial.key))
             );
         }
     }
@@ -366,7 +427,8 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
                 .filter(|c| {
                     c.can_be_key() && queries.iter().any(|q| sql::mentions(&q.sql, &c.name))
                 })
-                .map(|c| c.name.clone())
+                // Quoted where the name needs it: `a-b` unquoted would sort by a minus b.
+                .map(|c| sql::display_ident(&c.name))
                 .collect();
             // Expressions of the current key over those columns, e.g. toStartOfMonth(date).
             for expr in &current {
@@ -428,36 +490,43 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             .collect();
         if !no_gain.is_empty() {
             notes.push(format!(
-                "not combined further, no query reads less with them as the key: {}",
+                "not combined further, none of them alone makes a query read a tenth less than with no key: {}",
                 no_gain.join(", ")
             ));
         }
 
+        // For each candidate that is an expression, the columns it is computed from.
+        let sources: Vec<(String, Vec<String>)> = useful
+            .iter()
+            .filter(|atom| {
+                !table
+                    .columns
+                    .iter()
+                    .any(|c| &sql::display_ident(&c.name) == *atom)
+            })
+            .map(|atom| {
+                let columns = table
+                    .columns
+                    .iter()
+                    .filter(|c| sql::mentions(atom, &c.name))
+                    .map(|c| sql::display_ident(&c.name))
+                    .collect();
+                (atom.clone(), columns)
+            })
+            .collect();
+
         let wanted = opts.depth.min(useful.len());
-        let mut depth = wanted;
-        while depth >= 2 && search::count_range(useful.len(), 2, depth) > opts.max_trials {
-            depth -= 1;
-        }
-        if depth < wanted {
-            notes.push(format!(
-                "stopped at {} key columns instead of {}: {} columns give {} orderings up to {} columns, more than --max-trials {}",
-                depth,
-                wanted,
-                useful.len(),
-                search::count_range(useful.len(), 2, wanted),
-                wanted,
-                opts.max_trials
-            ));
-        }
-        if depth >= 2 {
+        let everything = search::count_range(useful.len(), 2, wanted);
+        if wanted >= 2 && everything <= opts.max_trials {
             let mut keys = Vec::new();
-            for len in 2..=depth {
+            for len in 2..=wanted {
                 keys.extend(search::permutations(&useful, len));
             }
+            keys.retain(|key| !search::has_idle_expression(key, &sources));
             runner.say(&format!(
                 "{} orderings of 2 to {} of: {}",
                 keys.len(),
-                depth,
+                wanted,
                 useful.join(", ")
             ));
             for (i, key) in keys.iter().enumerate() {
@@ -467,18 +536,137 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
                     keys.len() - i - 1,
                 )?;
             }
+        } else if wanted >= 2 {
+            // Too many orderings to try them all. A key prunes by its leading columns
+            // first, so the orderings of each length are grown from the best ones that are
+            // one column shorter, as many of them as the budget allows.
+            let mut shorter: Vec<usize> = Vec::new();
+            for column in &useful {
+                shorter.push(runner.run(std::slice::from_ref(column), "", 0)?);
+            }
+            let mut used: u64 = 0;
+            let mut steps: Vec<String> = Vec::new();
+            for len in 2..=wanted {
+                let share = opts.max_trials.saturating_sub(used) / (wanted - len + 1) as u64;
+                let per_ordering = (useful.len() - (len - 1)) as u64;
+                let width = ((share / per_ordering) as usize).min(shorter.len());
+                if width == 0 {
+                    break;
+                }
+                let share_of =
+                    |t: usize| score(&runner.trials[t], runner.bench.queries(), runner.total_rows);
+                shorter.sort_by(|&a, &b| {
+                    share_of(a).total_cmp(&share_of(b)).then(
+                        runner.trials[a]
+                            .bytes_on_disk
+                            .cmp(&runner.trials[b].bytes_on_disk),
+                    )
+                });
+                shorter.truncate(width);
+                let mut keys: Vec<Vec<String>> = Vec::new();
+                for &t in &shorter {
+                    for column in &useful {
+                        if !runner.trials[t].key.contains(column) {
+                            let mut key = runner.trials[t].key.clone();
+                            key.push(column.clone());
+                            if !search::has_idle_expression(&key, &sources) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                }
+                runner.say(&format!(
+                    "{} orderings of {} columns, grown from the best {} of {}",
+                    keys.len(),
+                    len,
+                    width,
+                    len - 1
+                ));
+                steps.push(format!(
+                    "the best {} of {} {} gave {} of {}",
+                    width,
+                    len - 1,
+                    if len == 2 { "column" } else { "columns" },
+                    keys.len(),
+                    len
+                ));
+                used += keys.len() as u64;
+                let mut grown = Vec::with_capacity(keys.len());
+                for (i, key) in keys.iter().enumerate() {
+                    grown.push(runner.run(
+                        key,
+                        &format!("{}/{}", i + 1, keys.len()),
+                        keys.len() - i - 1,
+                    )?);
+                }
+                shorter = grown;
+            }
+            notes.push(format!(
+                "{} columns give {} orderings of 2 to {} columns, more than --max-trials {}; instead of all of them, each length was grown from the best orderings one column shorter: {}",
+                useful.len(),
+                everything,
+                wanted,
+                opts.max_trials,
+                if steps.is_empty() {
+                    "the budget did not reach two columns".to_string()
+                } else {
+                    steps.join(", ")
+                }
+            ));
         }
     }
+    let mut outcome = Outcome {
+        run: RunInfo {
+            chordin: env!("CARGO_PKG_VERSION").to_string(),
+            clickhouse,
+            started_at,
+            schema: opts.schema.display().to_string(),
+            data: opts.data.display().to_string(),
+            queries: opts.queries.display().to_string(),
+            columns: opts.columns.clone(),
+            depth: opts.depth,
+            max_trials: opts.max_trials,
+            runs: opts.runs,
+            table_rows: opts.table_rows,
+            granule_rows,
+        },
+        table: table.clone(),
+        queries: runner.bench.queries().to_vec(),
+        trials: std::mem::take(&mut runner.trials),
+        current,
+        total_rows: runner.total_rows,
+        notes: Vec::new(),
+        seconds: 0.0,
+        work_dir: None,
+        projection_check: None,
+    };
+    if !table.fixed_key_set() {
+        outcome.projection_check = check_projections(&mut runner, &outcome, &mut notes)?;
+    }
     runner.close();
-
-    let Runner {
-        bench,
-        trials,
-        total_rows,
-        ..
-    } = runner;
-    let queries = bench.queries().to_vec();
-    drop(bench);
+    drop(runner);
+    let (queries, trials, total_rows) = (&outcome.queries, &outcome.trials, outcome.total_rows);
+    // ClickHouse counts a row each time a query reads it, so a share can go above 100%.
+    // The note names the queries whose share prints as 101% or more somewhere.
+    let more_than_once: Vec<&str> = queries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            trials
+                .iter()
+                .any(|t| t.queries[*i].read_rows as f64 > total_rows as f64 * PRINTS_ABOVE_ALL)
+        })
+        .map(|(_, q)| q.label.as_str())
+        .collect();
+    if !more_than_once.is_empty() {
+        let one = more_than_once.len() == 1;
+        notes.push(format!(
+            "{} {} some rows more than once (several subqueries over the table, a self-join, or a second read for the rows a LIMIT keeps) and each read counts, so {} share of the table's rows can be above 100%",
+            more_than_once.join(", "),
+            if one { "reads" } else { "read" },
+            if one { "its" } else { "their" },
+        ));
+    }
     // Queries that ran under the current ordering but failed under another one.
     for (i, query) in queries.iter().enumerate() {
         let failed: Vec<&Trial> = trials
@@ -495,30 +683,111 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             ));
         }
     }
-    Ok(Outcome {
-        run: RunInfo {
-            chordin: env!("CARGO_PKG_VERSION").to_string(),
-            clickhouse,
-            started_at,
-            schema: opts.schema.display().to_string(),
-            data: opts.data.display().to_string(),
-            queries: opts.queries.display().to_string(),
-            columns: opts.columns.clone(),
-            depth: opts.depth,
-            max_trials: opts.max_trials,
-            runs: opts.runs,
-            table_rows: opts.table_rows,
-            granule_rows,
-        },
-        table,
-        queries,
-        trials,
-        current,
-        total_rows,
-        notes,
-        seconds: started.elapsed().as_secs_f64(),
-        work_dir: None,
-    })
+    outcome.notes = notes;
+    outcome.seconds = started.elapsed().as_secs_f64();
+    Ok(outcome)
+}
+
+/// Builds the table under the best ordering once more with the projections the report is
+/// about to propose, and measures the queries on it.
+///
+/// What a query reads under another ordering does not say what it reads from a projection
+/// in that ordering: ClickHouse has to choose the projection, and it does not always. A
+/// projection it did not read the query from is dropped with a note, and the table is built
+/// again with the ones that are left, so that the figures in the report are those of the
+/// table the report describes.
+fn check_projections(
+    runner: &mut Runner,
+    outcome: &Outcome,
+    notes: &mut Vec<String>,
+) -> Result<Option<ProjectionCheck>> {
+    let analysis = report::analyze(outcome)?;
+    if analysis.hints.is_empty() {
+        return Ok(None);
+    }
+    let best = outcome.trials[analysis.best].key.clone();
+    let mut wanted: Vec<Vec<String>> = Vec::new();
+    for hint in &analysis.hints {
+        if !wanted.contains(&hint.better_order_by) {
+            wanted.push(hint.better_order_by.clone());
+        }
+    }
+    let mut reported: Vec<&str> = Vec::new();
+    for round in 0..2 {
+        let names: Vec<String> = wanted.iter().map(|order| render_key(order)).collect();
+        let noun = if wanted.len() == 1 {
+            "projection"
+        } else {
+            "projections"
+        };
+        runner.say(&format!(
+            "checking the {} sorted by {} on a table ordered by {}",
+            noun,
+            names.join(" and "),
+            render_key(&best)
+        ));
+        let trial = match runner.bench.run_with_projections(&best, &wanted) {
+            Ok(trial) => trial,
+            Err(error) => {
+                notes.push(format!(
+                    "the table with the proposed {} could not be built, so the figures for {} are put together from separate trials: {}",
+                    noun,
+                    if wanted.len() == 1 { "it" } else { "them" },
+                    first_line(&format!("{:#}", error))
+                ));
+                return Ok(None);
+            }
+        };
+        if runner.progress == Progress::Lines {
+            eprintln!(
+                "  {:>9}  read {:>6}  {:>5.1}s  ORDER BY {} with {}",
+                "check",
+                pct(score(&trial, &outcome.queries, outcome.total_rows)),
+                trial.seconds,
+                sql::printable(&render_key(&best)),
+                sql::printable(&names.join(", "))
+            );
+        }
+        let check = ProjectionCheck {
+            projections: wanted.clone(),
+            trial,
+        };
+        let mut used: Vec<Vec<String>> = Vec::new();
+        for hint in &analysis.hints {
+            if !wanted.contains(&hint.better_order_by) {
+                continue;
+            }
+            match report::read_with_projection(outcome, &check, hint) {
+                Some(_) => {
+                    if !used.contains(&hint.better_order_by) {
+                        used.push(hint.better_order_by.clone());
+                    }
+                }
+                None if !reported.contains(&hint.query.as_str()) => {
+                    reported.push(&hint.query);
+                    let read = outcome
+                        .queries
+                        .iter()
+                        .position(|q| q.label == hint.query)
+                        .map(|i| check.trial.queries[i].charged_rows(outcome.total_rows))
+                        .unwrap_or(outcome.total_rows);
+                    notes.push(format!(
+                        "{}: a projection sorted by {} was built for it on the table ordered by {}, and ClickHouse did not read the query from it ({} of the table with the projection in place), so it is not proposed",
+                        hint.query,
+                        render_key(&hint.better_order_by),
+                        render_key(&best),
+                        pct(read as f64 / outcome.total_rows as f64)
+                    ));
+                }
+                None => {}
+            }
+        }
+        if used.len() == wanted.len() || used.is_empty() || round == 1 {
+            return Ok(Some(check));
+        }
+        wanted = used;
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

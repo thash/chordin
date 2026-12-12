@@ -84,7 +84,15 @@ pub struct Table {
 }
 
 /// Settings that change how a sorting key behaves and exist in every build.
-const CARRIED_SETTINGS: [&str; 2] = ["index_granularity", "allow_nullable_key"];
+const CARRIED_SETTINGS: [&str; 3] = [
+    "index_granularity",
+    "index_granularity_bytes",
+    "allow_nullable_key",
+];
+
+/// The default of `index_granularity_bytes`: a granule ends at this many bytes of rows
+/// when that comes before `index_granularity` rows.
+const GRANULE_BYTES: u64 = 10 * 1024 * 1024;
 
 impl Table {
     /// Reads the CREATE TABLE statement from `schema_file`, creates the table in a scratch
@@ -132,10 +140,6 @@ impl Table {
         let database = database.unwrap_or_else(|| "default".to_string());
 
         let scratch = work.join("schema");
-        if scratch.exists() {
-            std::fs::remove_dir_all(&scratch)
-                .with_context(|| format!("could not clear {}", scratch.display()))?;
-        }
         let create = format!(
             "CREATE DATABASE IF NOT EXISTS {};\n{}\n;\n",
             sql::quote_ident(&database),
@@ -239,22 +243,30 @@ impl Table {
         self.engine != "MergeTree"
     }
 
-    /// Rows per granule in the table as it is defined.
-    pub fn index_granularity(&self) -> u64 {
-        self.settings
-            .iter()
-            .find_map(|s| {
-                let (name, value) = s.split_once('=')?;
-                (name.trim() == "index_granularity")
-                    .then(|| value.trim().parse::<u64>().ok())
-                    .flatten()
-            })
-            .unwrap_or(8192)
+    fn setting(&self, wanted: &str) -> Option<u64> {
+        self.settings.iter().find_map(|s| {
+            let (name, value) = s.split_once('=')?;
+            (name.trim() == wanted)
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
     }
 
-    /// The CREATE TABLE statement with another ORDER BY. `granule_rows` replaces the
-    /// table's `index_granularity` when the trial table holds a sample (see
-    /// [`scaled_granularity`]).
+    /// Rows per granule in the table as it is defined.
+    pub fn index_granularity(&self) -> u64 {
+        self.setting("index_granularity").unwrap_or(8192)
+    }
+
+    /// Bytes per granule in the table as it is defined; 0 when granules are a fixed
+    /// number of rows.
+    pub fn index_granularity_bytes(&self) -> u64 {
+        self.setting("index_granularity_bytes")
+            .unwrap_or(GRANULE_BYTES)
+    }
+
+    /// The CREATE TABLE statement of a trial table: the definition with another ORDER BY.
+    /// `granule_rows` replaces the table's `index_granularity` when the trial table holds a
+    /// sample (see [`scaled_granularity`]); the byte limit of a granule shrinks with it.
     pub fn create_sql(&self, key: &[String], granule_rows: Option<u64>) -> String {
         let columns: Vec<String> = self
             .columns
@@ -288,12 +300,25 @@ impl Table {
         ddl.push_str(&format!(" ORDER BY {}", render_key(key)));
         let mut settings: Vec<String> = self.settings.clone();
         if let Some(rows) = granule_rows {
-            settings.retain(|s| s.split('=').next().map(str::trim) != Some("index_granularity"));
+            let (base_rows, base_bytes) =
+                (self.index_granularity(), self.index_granularity_bytes());
+            settings.retain(|s| {
+                let name = s.split('=').next().map(str::trim);
+                name != Some("index_granularity") && name != Some("index_granularity_bytes")
+            });
             settings.push(format!("index_granularity = {}", rows));
+            if base_bytes > 0 && base_rows > 0 {
+                let bytes = (base_bytes as f64 * rows as f64 / base_rows as f64).round() as u64;
+                settings.push(format!("index_granularity_bytes = {}", bytes.max(1)));
+            } else if base_bytes == 0 {
+                settings.push("index_granularity_bytes = 0".to_string());
+            }
         }
-        if !settings.is_empty() {
-            ddl.push_str(&format!(" SETTINGS {}", settings.join(", ")));
-        }
+        // When a trial table does need a merge, the merge reads all columns in one pass.
+        // The column-by-column merge is several times slower on granules this small, and
+        // this way the merged part has its granules where a single sorted block has them.
+        settings.push("enable_vertical_merge_algorithm = 0".to_string());
+        ddl.push_str(&format!(" SETTINGS {}", settings.join(", ")));
         ddl
     }
 }
@@ -368,13 +393,21 @@ mod tests {
         };
         assert_eq!(
             table.create_sql(&["c".to_string(), "a".to_string()], None),
-            "CREATE TABLE `d`.`t` (\n    `a` UInt32,\n    `m` UInt8 MATERIALIZED a % 7\n) ENGINE = ReplacingMergeTree(v) PARTITION BY toYear(c) ORDER BY (c, a) SETTINGS index_granularity = 4096"
+            "CREATE TABLE `d`.`t` (\n    `a` UInt32,\n    `m` UInt8 MATERIALIZED a % 7\n) ENGINE = ReplacingMergeTree(v) PARTITION BY toYear(c) ORDER BY (c, a) SETTINGS index_granularity = 4096, enable_vertical_merge_algorithm = 0"
         );
         assert!(table.create_sql(&[], None).contains("ORDER BY tuple()"));
         assert_eq!(table.index_granularity(), 4096);
-        assert!(table
-            .create_sql(&["a".to_string()], Some(585))
-            .ends_with("ORDER BY (a) SETTINGS index_granularity = 585"));
+        // A seventh of the rows per granule, and a seventh of the bytes.
+        assert!(table.create_sql(&["a".to_string()], Some(585)).ends_with(
+            "ORDER BY (a) SETTINGS index_granularity = 585, index_granularity_bytes = 1497600, enable_vertical_merge_algorithm = 0"
+        ));
+        let mut fixed = table.clone();
+        fixed
+            .settings
+            .push("index_granularity_bytes = 0".to_string());
+        assert!(fixed.create_sql(&["a".to_string()], Some(585)).ends_with(
+            "SETTINGS index_granularity = 585, index_granularity_bytes = 0, enable_vertical_merge_algorithm = 0"
+        ));
         assert!(table.fixed_key_set());
     }
 

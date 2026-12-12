@@ -30,10 +30,9 @@ pub struct Local {
 }
 
 impl Local {
-    /// `work` receives the config file; it is created when missing.
+    /// `work` receives the config file. It has to be a directory nothing else writes to:
+    /// clickhouse-local also reads the `conf.d` and `config.d` directories next to its config.
     pub fn new(bin: &Path, work: &Path) -> Result<Local> {
-        std::fs::create_dir_all(work)
-            .with_context(|| format!("could not create {}", work.display()))?;
         let config = work.join("clickhouse-local.xml");
         std::fs::write(&config, CONFIG)
             .with_context(|| format!("could not write {}", config.display()))?;

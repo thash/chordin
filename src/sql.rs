@@ -45,6 +45,29 @@ pub fn code_mask(sql: &str) -> Vec<bool> {
                 }
                 i = (i + 2).min(b.len());
             }
+            // `# comment` and `#!comment`, as in MySQL.
+            b'#' if i + 1 < b.len() && (b[i + 1] == b' ' || b[i + 1] == b'!') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // A heredoc: `$tag$ any text $tag$`, the tag possibly empty.
+            b'$' if i == 0 || !is_word_byte(b[i - 1]) => {
+                let mut close = i + 1;
+                while close < b.len() && is_word_byte(b[close]) {
+                    close += 1;
+                }
+                if close < b.len() && b[close] == b'$' {
+                    let tag = &b[i..=close];
+                    i = match find_bytes(b, tag, close + 1) {
+                        Some(end) => end + tag.len(),
+                        None => b.len(),
+                    };
+                } else {
+                    mask[i] = true;
+                    i += 1;
+                }
+            }
             _ => {
                 mask[i] = true;
                 i += 1;
@@ -52,6 +75,19 @@ pub fn code_mask(sql: &str) -> Vec<bool> {
         }
     }
     mask
+}
+
+/// The text as it is safe to print on a terminal: control characters, which is what escape
+/// sequences are made of, become `\u{fffd}`. Line breaks stay and a tab becomes a space.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' => c,
+            '\t' => ' ',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -97,7 +133,7 @@ pub fn leading_code_offset(stmt: &str) -> usize {
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
             i += 1;
-        } else if !mask[i] && (b[i] == b'-' || b[i] == b'/') {
+        } else if !mask[i] && (b[i] == b'-' || b[i] == b'/' || b[i] == b'#') {
             // inside a comment: skip to the next plain byte
             while i < b.len() && !mask[i] {
                 i += 1;
@@ -417,7 +453,40 @@ pub fn filter_clause(sql: &str) -> Option<String> {
         .iter()
         .filter_map(|k| find_keyword_masked(sql, &mask, k))
         .min()?;
-    let (rest, rest_mask) = (&sql[start..], &mask[start..]);
+    Some(squeeze(&sql[start..clause_end(sql, &mask, start)]))
+}
+
+/// The first WHERE or PREWHERE clause of a subquery, for a statement that filters nowhere
+/// else: `SELECT avg(c) FROM (SELECT count() AS c FROM t WHERE a = 1 GROUP BY b)`.
+pub fn subquery_filter_clause(sql: &str) -> Option<String> {
+    let mask = code_mask(sql);
+    let b = sql.as_bytes();
+    let start = (0..b.len()).find(|&i| {
+        mask[i]
+            && (i == 0 || !is_word_byte(b[i - 1]))
+            && ["PREWHERE", "WHERE"]
+                .iter()
+                .any(|k| keyword_at(b, &mask, i, k))
+    })?;
+    Some(squeeze(&sql[start..clause_end(sql, &mask, start)]))
+}
+
+/// The statement on one line: every run of whitespace becomes a space.
+pub fn squeeze(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn keyword_at(b: &[u8], mask: &[bool], i: usize, keyword: &str) -> bool {
+    let k = keyword.as_bytes();
+    i + k.len() <= b.len()
+        && mask[i..i + k.len()].iter().all(|m| *m)
+        && b[i..i + k.len()].eq_ignore_ascii_case(k)
+        && (i + k.len() == b.len() || !is_word_byte(b[i + k.len()]))
+}
+
+/// Where the clause starting at `start` ends: at the next clause of the same SELECT, or at
+/// the bracket that closes the subquery it is in.
+fn clause_end(sql: &str, mask: &[bool], start: usize) -> usize {
     const NEXT_CLAUSE: [&str; 11] = [
         "GROUP",
         "ORDER",
@@ -431,12 +500,31 @@ pub fn filter_clause(sql: &str) -> Option<String> {
         "SETTINGS",
         "FORMAT",
     ];
-    let end = NEXT_CLAUSE
-        .iter()
-        .filter_map(|k| find_keyword_masked(rest, rest_mask, k))
-        .min()
-        .unwrap_or(rest.len());
-    Some(rest[..end].split_whitespace().collect::<Vec<_>>().join(" "))
+    let b = sql.as_bytes();
+    let mut depth = 0i32;
+    for i in start..b.len() {
+        if !mask[i] {
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        if depth == 0
+            && i > start
+            && !is_word_byte(b[i - 1])
+            && NEXT_CLAUSE.iter().any(|k| keyword_at(b, mask, i, k))
+        {
+            return i;
+        }
+    }
+    b.len()
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -470,6 +558,32 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0], "SELECT ';' AS a");
         assert!(parts[1].ends_with("SELECT 2 /* ; */"));
+    }
+
+    #[test]
+    fn hash_comments_and_heredocs_are_not_sql() {
+        // ClickHouse reads `# ` and `#!` as comments and `$tag$ ... $tag$` as a string.
+        let script = "SELECT 1 # it's one; really\n; SELECT $doc$ a ; b ' $doc$ AS s; SELECT $$;$$";
+        let parts = split_statements(script);
+        assert_eq!(parts.len(), 3, "{:?}", parts);
+        assert_eq!(parts[1], "SELECT $doc$ a ; b ' $doc$ AS s");
+        assert_eq!(parts[2], "SELECT $$;$$");
+        // Neither a number sign inside an expression nor a dollar inside a name starts one.
+        assert_eq!(
+            split_statements("SELECT a#b; SELECT x$y$z; SELECT 1").len(),
+            3
+        );
+        let stmt = "# weight: 2\nSELECT 1";
+        assert_eq!(&stmt[leading_code_offset(stmt)..], "SELECT 1");
+    }
+
+    #[test]
+    fn text_for_a_terminal() {
+        assert_eq!(
+            printable("a\x1b[31mb\tc\nd\r"),
+            "a\u{fffd}[31mb c\nd\u{fffd}"
+        );
+        assert_eq!(printable("東京 (a, b)"), "東京 (a, b)");
     }
 
     #[test]
@@ -578,5 +692,21 @@ mod tests {
             Some("WHERE b IN (SELECT b FROM u ORDER BY b)")
         );
         assert_eq!(filter_clause("SELECT count() FROM t"), None);
+        // A statement that only filters inside its subqueries: the first of those filters.
+        let nested = "SELECT avg(c) FROM (\n  SELECT count() AS c FROM t\n  WHERE a > 10 AND y = 2007\n  GROUP BY b\n) q JOIN (SELECT b FROM t WHERE y = 2007 GROUP BY b) qq USING b";
+        assert_eq!(filter_clause(nested), None);
+        assert_eq!(
+            subquery_filter_clause(nested).as_deref(),
+            Some("WHERE a > 10 AND y = 2007")
+        );
+        assert_eq!(
+            subquery_filter_clause("SELECT a FROM (SELECT a FROM t WHERE b = 1)").as_deref(),
+            Some("WHERE b = 1")
+        );
+        assert_eq!(subquery_filter_clause("SELECT 'WHERE' FROM t"), None);
+        assert_eq!(
+            squeeze("SELECT\n    a,\n    b\nFROM t"),
+            "SELECT a, b FROM t"
+        );
     }
 }

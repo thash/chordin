@@ -17,6 +17,14 @@ pub struct Query {
     pub weight: f64,
 }
 
+/// The largest weight a query can have. The limit keeps the sum of the weights, and with it
+/// every share, a finite number.
+pub const MAX_WEIGHT: f64 = 1e9;
+
+pub fn valid_weight(weight: f64) -> bool {
+    weight > 0.0 && weight <= MAX_WEIGHT
+}
+
 /// Reads a file of semicolon-separated statements. Returns the SELECT statements and a note
 /// for every statement that was left out.
 pub fn load(path: &Path) -> Result<(Vec<Query>, Vec<String>)> {
@@ -63,7 +71,7 @@ fn weight_in(comments: &str) -> Option<f64> {
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '.')
             .collect();
-        number.parse::<f64>().ok().filter(|w| *w > 0.0)
+        number.parse::<f64>().ok().filter(|w| valid_weight(*w))
     })
 }
 
@@ -100,5 +108,12 @@ mod tests {
             Some(5.0)
         );
         assert_eq!(weight_in("-- no number here: weight\n"), None);
+        // A weight that is zero, or so large that the shares would stop being numbers,
+        // is not taken.
+        assert_eq!(weight_in("-- weight: 0\n"), None);
+        assert_eq!(
+            weight_in(&format!("-- weight: {}\n", "9".repeat(400))),
+            None
+        );
     }
 }

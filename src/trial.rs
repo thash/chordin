@@ -8,16 +8,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::local::{Local, Mode};
+use crate::report::projection_sql;
 use crate::schema::{render_key, scaled_granularity, Table};
 use crate::sql::{quote_ident, quote_str};
 use crate::workload::{first_line, Query};
 
 /// How a trial is measured, in words, for the record.
-pub const METHOD: [&str; 4] = [
-    "every ordering gets its own table: a single-threaded INSERT that keeps the row order of the data file, then OPTIMIZE TABLE ... FINAL; the same inputs build the same table byte for byte",
+pub const METHOD: [&str; 5] = [
+    "every ordering gets its own table: a single-threaded INSERT that keeps the row order of the data file and sorts as many rows in one block as memory allows, then OPTIMIZE TABLE ... FINAL when that left several parts in a partition or the engine merges rows by their key; the same inputs build the same table byte for byte",
     "the queries run unmodified with max_threads = 1 and use_query_condition_cache = 0, which makes the rows read the same on every run",
     "read_rows, read_bytes and marks (ProfileEvents['SelectedMarks']) come from system.query_log",
     "a query that fails under an ordering is charged the whole table for that ordering",
+    "projection_trial, when present: the table under the best ordering built once more, the same way, with the projections of summary.projection_candidates defined before the INSERT; what the queries read with a projection is measured on it",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +80,23 @@ struct FileColumn {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct MemoryRow {
+    memory_limit: String,
+}
+
+/// Bytes of rows (uncompressed) the INSERT sorts and writes as one part: an eighth of the
+/// memory clickhouse-local allows itself, which is 90% of the machine's by default.
+///
+/// A sample that fits in one block becomes one sorted part per partition and needs no
+/// merge afterwards. On a table of a hundred columns the merge is most of the build.
+fn insert_block_bytes(memory_limit: u64) -> u64 {
+    (memory_limit / 8).clamp(256 << 20, 16 << 30)
+}
+
+/// The block size when clickhouse-local does not say how much memory it may use.
+const INSERT_BLOCK_BYTES: u64 = 1 << 30;
+
 pub struct Bench<'a> {
     local: &'a Local,
     table: &'a Table,
@@ -90,6 +109,8 @@ pub struct Bench<'a> {
     counter: usize,
     /// Rows per granule in the trial tables, when it differs from the table's own.
     granule_rows: Option<u64>,
+    /// See [`insert_block_bytes`].
+    block_bytes: u64,
 }
 
 impl<'a> Bench<'a> {
@@ -104,16 +125,35 @@ impl<'a> Bench<'a> {
     ) -> Result<Bench<'a>> {
         let data = std::fs::canonicalize(data)
             .with_context(|| format!("could not find the data file {}", data.display()))?;
+        // file() takes its argument as a pattern and would load the neighbours it matches.
+        if data.to_string_lossy().contains(['*', '?', '{']) {
+            bail!(
+                "the path {} has a *, ? or {{ in it, which clickhouse-local reads as a pattern; \
+                 rename the file or the directory",
+                data.display()
+            );
+        }
         let probe = work.join("probe");
         let describe = format!(
-            "DESCRIBE file({}) FORMAT JSONEachRow;\n",
+            "DESCRIBE file({}) FORMAT JSONEachRow;\n\
+             SELECT value AS memory_limit FROM system.server_settings \
+             WHERE name = 'max_server_memory_usage' FORMAT JSONEachRow;\n",
             quote_str(&data.to_string_lossy())
         );
         let out = local
             .run(&probe, &describe, Mode::Strict)
             .with_context(|| format!("clickhouse-local cannot read {}", data.display()))?;
         let mut in_file = Vec::new();
+        let mut block_bytes = INSERT_BLOCK_BYTES;
         for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            if line.contains("\"memory_limit\"") {
+                if let Ok(row) = serde_json::from_str::<MemoryRow>(line) {
+                    if let Ok(limit) = row.memory_limit.parse::<u64>() {
+                        block_bytes = insert_block_bytes(limit);
+                    }
+                }
+                continue;
+            }
             let column: FileColumn =
                 serde_json::from_str(line).context("unexpected DESCRIBE output")?;
             in_file.push(column.name);
@@ -143,6 +183,7 @@ impl<'a> Bench<'a> {
             keep,
             counter: 0,
             granule_rows: None,
+            block_bytes,
         })
     }
 
@@ -178,14 +219,20 @@ impl<'a> Bench<'a> {
     }
 
     pub fn run(&mut self, key: &[String]) -> Result<Trial> {
+        self.run_with_projections(key, &[])
+    }
+
+    /// A trial whose table also has a projection sorted by each of `projections`, added
+    /// with the statement the report prints for it.
+    pub fn run_with_projections(
+        &mut self,
+        key: &[String],
+        projections: &[Vec<String>],
+    ) -> Result<Trial> {
         let started = Instant::now();
         self.counter += 1;
         let dir = self.work.join(format!("t{:04}", self.counter));
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .with_context(|| format!("could not clear {}", dir.display()))?;
-        }
-        let result = self.measure(&dir, key);
+        let result = self.measure(&dir, key, projections);
         if !self.keep {
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_file(dir.with_extension("sql"));
@@ -195,8 +242,13 @@ impl<'a> Bench<'a> {
         Ok(trial)
     }
 
-    fn measure(&self, dir: &Path, key: &[String]) -> Result<Trial> {
+    fn measure(&self, dir: &Path, key: &[String], projections: &[Vec<String>]) -> Result<Trial> {
         let target = self.table.qualified();
+        // Defined on the empty table, so that the INSERT writes them with the rows.
+        let add_projections: String = projections
+            .iter()
+            .map(|order| format!("{}\n", projection_sql(&target, order)[0]))
+            .collect();
         let columns = self
             .insert_columns
             .iter()
@@ -208,26 +260,53 @@ impl<'a> Bench<'a> {
         // its granule boundaries in slightly different places, and the rows a query reads
         // move by a granule or two. This way the same inputs build the same table,
         // byte for byte.
+        //
+        // The insert also sorts as many rows as fit in `block_bytes` at once, and each
+        // sorted block becomes a part. A sample that fits in one block is then already
+        // what OPTIMIZE ... FINAL would leave: one sorted part per partition.
         let setup = format!(
             "CREATE DATABASE IF NOT EXISTS {db};\n\
              {create};\n\
+             {add_projections}\
              SET max_insert_threads = 1;\n\
              SET max_threads = 1;\n\
              SET input_format_parquet_preserve_order = 1;\n\
+             SET min_insert_block_size_rows = 0;\n\
+             SET min_insert_block_size_bytes = {block};\n\
+             SET max_partitions_per_insert_block = 0;\n\
              INSERT INTO {target} ({columns}) SELECT {columns} FROM file({file});\n\
-             OPTIMIZE TABLE {target} FINAL;\n",
+             SELECT max(parts) FROM (SELECT count() AS parts FROM system.parts \
+             WHERE active AND database = {db_name} AND table = {table_name} \
+             GROUP BY partition_id) FORMAT TSV;\n",
             db = quote_ident(&self.table.database),
             create = self.table.create_sql(key, self.granule_rows),
+            add_projections = add_projections,
+            block = self.block_bytes,
             target = target,
             columns = columns,
             file = quote_str(&self.data.to_string_lossy()),
+            db_name = quote_str(&self.table.database),
+            table_name = quote_str(&self.table.name),
         );
-        self.local.run(dir, &setup, Mode::Strict).with_context(|| {
+        let could_not_build = || {
             format!(
                 "could not build the table with ORDER BY {}",
                 render_key(key)
             )
-        })?;
+        };
+        let out = self
+            .local
+            .run(dir, &setup, Mode::Strict)
+            .with_context(could_not_build)?;
+        // Anything but a plain "1" or "0" gets the merge: it costs time, never correctness.
+        let one_part_each = matches!(out.trim(), "0" | "1");
+        // ReplacingMergeTree and its relatives only drop or combine rows in a merge.
+        if !one_part_each || self.table.fixed_key_set() {
+            let merge = format!("OPTIMIZE TABLE {} FINAL;\n", target);
+            self.local
+                .run(dir, &merge, Mode::Strict)
+                .with_context(could_not_build)?;
+        }
 
         // Each query runs under its own log_comment, which is how its row in the query log
         // is found again. The query text itself is not touched.
