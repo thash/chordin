@@ -226,6 +226,7 @@ its notes.
 - `queries.sql` holds real statements with their constants, and `sample.parquet` holds real
   rows. Check both before you share them.
 - The query log holds what the server has kept. A statement older than the log's `TTL` is
-  gone, and so is one that ran while the query log was off.
+  gone, and so is one that ran while the query log was off. The server writes the log in
+  batches, so the statements of the last seconds before a pull can be missing too.
 - The trial tables are built by your local `clickhouse`, which can be a newer version than
   the server. What a query reads can differ between versions.
