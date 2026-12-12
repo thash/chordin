@@ -47,7 +47,10 @@ impl Server {
             .map(|l| l.local_addr().unwrap().port())
             .collect();
         let log = std::fs::File::create(dir.join("server.log")).unwrap();
+        // Without this the server forks, and killing the process started here leaves the
+        // fork running.
         let child = Command::new(&bin)
+            .env("CLICKHOUSE_WATCHDOG_ENABLE", "0")
             .current_dir(&dir)
             .args(["server", "--"])
             .arg(format!("--path={}/", dir.join("data").display()))
@@ -124,6 +127,10 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failed test keeps its files, the server's log among them.
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
