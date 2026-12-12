@@ -10,8 +10,8 @@ the queries. 100% is a full scan by every query, and lower is better.
 
 chordin takes a table definition, a sample of the table's rows and the queries you run
 against it. It builds the table once per candidate `ORDER BY` in `clickhouse local`, runs
-every query against every candidate, and ranks the candidates by that percentage. It does
-not connect to a server.
+every query against every candidate, and ranks the candidates by that percentage. All of
+this runs on your machine.
 
 ```
 chordin try --schema schema.sql --data sample.parquet --queries queries.sql \
@@ -54,8 +54,9 @@ cargo install --git https://github.com/thash/chordin
 `chordin try --help` lists the other options. [docs/inputs.md](docs/inputs.md) shows how
 to take a sample that gives usable numbers.
 
-`chordin pull` writes the three files from a running server. The queries are the `SELECT`
-statements on the table in `system.query_log`, weighted by how often they ran:
+`chordin pull` writes the three files from a running server, which it only reads. The
+queries are the `SELECT` statements on the table in `system.query_log`, weighted by how
+often they ran:
 
 ```
 chordin pull db.events -- --host abc123.clickhouse.cloud --secure --login

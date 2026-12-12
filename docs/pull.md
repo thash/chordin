@@ -96,6 +96,10 @@ statement ends in `INTO OUTFILE`, so the client writes the result to a file on y
 machine. This is `pull.sql` from the run above:
 
 ```sql
+-- Stops here for a view or a Distributed table: the sample is taken by part.
+SELECT throwIf(engine NOT LIKE '%MergeTree', 'chordin: not a MergeTree table') /* chordin pull */
+FROM system.tables WHERE database = 'default' AND name = 'uk_prices_3' FORMAT Null;
+
 SHOW CREATE TABLE `default`.`uk_prices_3` /* chordin pull */
 INTO OUTFILE '/work/default.uk_prices_3/schema.sql' FORMAT TSVRaw;
 
@@ -105,7 +109,7 @@ FROM `default`.`uk_prices_3`
 INTO OUTFILE '/work/default.uk_prices_3/table.json' FORMAT JSONEachRow;
 
 -- One row per query shape: statements that differ only in their constants are one shape.
-SELECT toString(hash) AS hash, runs, last_run, other_tables,
+SELECT toString(hash) AS hash, runs, last_run, read_rows, other_tables,
     count() OVER () AS shapes, example AS query /* chordin pull */
 FROM
 (
@@ -113,6 +117,7 @@ FROM
         normalized_query_hash AS hash,
         count() AS runs,
         max(event_time) AS last_run,
+        toUInt64(avg(read_rows)) AS read_rows,
         arraySort(arrayFilter(t -> t != 'default.uk_prices_3', groupUniqArrayArray(tables))) AS other_tables,
         argMax(query, event_time_microseconds) AS example
     FROM clusterAllReplicas(default, system.query_log)
@@ -181,6 +186,22 @@ The two statements with one run in the output above were typed by hand once.
 `--min-runs 2` keeps such statements out. `queries.sql` is also a file for you to edit:
 delete what is not part of the workload, and change a weight that does not reflect how
 much a query matters.
+
+### What the server read
+
+`query_log.jsonl` keeps `read_rows`, the rows the server read per run of a shape, on
+average. Next to the `today` column of `chordin try` it shows how close the trial tables
+are to the real one:
+
+| Query | Server, `read_rows` | Share of 30,033,202 rows | `today` in `chordin try` |
+|---|---|---|---|
+| `WHERE postcode1 = 'RG1'` | 36,866 | 0.12% | 0.22% |
+| `WHERE town = 'BATH'` | 460,925 | 1.5% | 100% |
+| `WHERE district = 'GREENWICH' AND date >= …` | 30,033,199 | 100% | 100% |
+
+The second row differs because the table has a projection sorted by `town`, and chordin
+builds its trial tables without the projections of the table. `chordin try` says so in
+its notes.
 
 ## Options
 
