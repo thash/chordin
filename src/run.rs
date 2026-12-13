@@ -12,7 +12,7 @@ use crate::report::{self, pct, score};
 use crate::schema::{render_key, Table};
 use crate::search;
 use crate::sql;
-use crate::trial::{Bench, Trial};
+use crate::trial::{Bench, QueryMetric, Trial};
 use crate::workload::{self, first_line, Query};
 
 pub struct TryOptions {
@@ -251,6 +251,24 @@ impl Runner<'_> {
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
         }
+    }
+}
+
+/// Whether the query read clearly fewer rows than the granules its index selected hold:
+/// it stopped before the end, as a query does once its LIMIT is full.
+fn stopped_early(metric: &QueryMetric, granule_rows: u64, total_rows: u64) -> bool {
+    let selected = metric.marks.saturating_mul(granule_rows).min(total_rows);
+    metric.error.is_none() && (metric.read_rows as f64) < 0.9 * selected as f64
+}
+
+/// How many times the rows of the data file the table has, as a whole number or with one
+/// decimal below ten: `10`, `2.5`.
+fn factor_of(table_rows: u64, sample_rows: u64) -> String {
+    let ratio = table_rows as f64 / sample_rows.max(1) as f64;
+    if ratio >= 9.95 {
+        format!("{:.0}", ratio)
+    } else {
+        format!("{:.1}", ratio)
     }
 }
 
@@ -669,6 +687,37 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             if one { "its" } else { "their" },
         ));
     }
+    // A query that stops at its LIMIT reads a number of rows, not a share of them: about as
+    // many from a sample as from the table. Smaller granules do not correct that, so on a
+    // sample the share of such a query is too large, by up to the sampling ratio.
+    if let Some(table_rows) = opts.table_rows.filter(|rows| *rows > total_rows) {
+        let shown = [
+            trials.iter().position(|t| t.key == outcome.current),
+            report::ranking(&outcome).first().copied(),
+        ];
+        let stops_early: Vec<&str> = queries
+            .iter()
+            .enumerate()
+            .filter(|(i, q)| {
+                sql::mentions(&q.sql.to_ascii_uppercase(), "LIMIT")
+                    && shown
+                        .iter()
+                        .flatten()
+                        .any(|&t| stopped_early(&trials[t].queries[*i], granule_rows, total_rows))
+            })
+            .map(|(_, q)| q.label.as_str())
+            .collect();
+        if !stops_early.is_empty() {
+            let one = stops_early.len() == 1;
+            notes.push(format!(
+                "{} {} at {} LIMIT before reading all the rows the index selected. Such a query reads about as many rows from the data file as it would from the table, so its share of the table is lower than the one shown, by up to {}× (the table has that many times the rows of the data file)",
+                report::and_list(&stops_early),
+                if one { "stops" } else { "stop" },
+                if one { "its" } else { "their" },
+                factor_of(table_rows, total_rows),
+            ));
+        }
+    }
     // Queries that ran under the current ordering but failed under another one.
     for (i, query) in queries.iter().enumerate() {
         let failed: Vec<&Trial> = trials
@@ -795,6 +844,31 @@ fn check_projections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_query_that_stopped_at_its_limit() {
+        let metric = |read_rows: u64, marks: u64| QueryMetric {
+            read_rows,
+            read_bytes: 0,
+            marks,
+            duration_ms: 0,
+            error: None,
+        };
+        // 244 granules of 823 rows selected, 200,855 rows in the data file.
+        assert!(stopped_early(&metric(29_628, 244), 823, 200_855));
+        assert!(!stopped_early(&metric(200_855, 244), 823, 200_855));
+        // The last granule is not full: 2 granules hold 1,647 rows here, not 1,646.
+        assert!(!stopped_early(&metric(1_647, 2), 823, 200_855));
+        // A query that reads the table twice read more than was selected.
+        assert!(!stopped_early(&metric(4_938, 3), 823, 200_855));
+        let mut failed = metric(0, 244);
+        failed.error = Some("failed".to_string());
+        assert!(!stopped_early(&failed, 823, 200_855));
+
+        assert_eq!(factor_of(2_000_000, 200_855), "10");
+        assert_eq!(factor_of(12_525_825, 3_129_975), "4.0");
+        assert_eq!(factor_of(1_000_000, 400_000), "2.5");
+    }
 
     #[test]
     fn remaining_time() {

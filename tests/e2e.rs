@@ -255,7 +255,15 @@ fn shrinks_granules_when_the_data_is_a_sample() {
         "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\
          ENGINE = MergeTree ORDER BY id;\n",
     );
-    let queries = fixture.write("queries.sql", QUERIES);
+    // q3 stops once it has five rows; q4 has a LIMIT and still reads every row it selected.
+    let queries = fixture.write(
+        "queries.sql",
+        &format!(
+            "{}SELECT * FROM shop.events WHERE kind = 'buy' LIMIT 5;\n\
+             SELECT tenant, count() FROM shop.events GROUP BY tenant ORDER BY count() DESC LIMIT 3;\n",
+            QUERIES
+        ),
+    );
     // The 300,000 rows stand for a table of 3,000,000: granules go from 8192 rows to 819.
     let outcome = fixture.try_orderings(&schema, &queries, Some(3_000_000));
     assert!(
@@ -266,14 +274,27 @@ fn shrinks_granules_when_the_data_is_a_sample() {
         "{:?}",
         outcome.notes
     );
+    let stops: Vec<&String> = outcome
+        .notes
+        .iter()
+        .filter(|n| n.contains("LIMIT before reading"))
+        .collect();
+    assert_eq!(stops.len(), 1, "{:?}", outcome.notes);
+    assert!(
+        stops[0].starts_with("q3 stops at its LIMIT") && stops[0].contains("by up to 10×"),
+        "{}",
+        stops[0]
+    );
 
     // A tenant has about 600 rows. With 8192-row granules the best ordering cannot read
     // less than one granule, 2.7% of the sample; with 819-row granules it reads under 1%.
     let order = report::ranking(&outcome);
     let best = &outcome.trials[order[0]];
     assert_eq!(best.key[0], "tenant", "best ordering: {:?}", best.key);
-    let best_share = report::score(best, &outcome.queries, outcome.total_rows);
-    assert!(best_share < 0.01, "best ordering reads {}", best_share);
+    for metric in &best.queries[..2] {
+        let share = metric.read_rows as f64 / outcome.total_rows as f64;
+        assert!(share < 0.01, "a query by tenant reads {}", share);
+    }
 }
 
 const PLAIN_SCHEMA: &str = "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\

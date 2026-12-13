@@ -105,7 +105,7 @@ The record is the format for scripts and coding agents. [docs/record.md](docs/re
 - Without `--table-rows`, a selective query reads a larger share of the sample than it reads of the full table.
 - The trial tables keep `PARTITION BY`. They leave out the skip indexes and projections your table has, `TTL`, `SAMPLE BY` and a `PRIMARY KEY` that is shorter than the `ORDER BY`.
 - chordin is designed for the plain `MergeTree` and `SharedMergeTree`. Take care when you apply chordin's suggestion to other engines such as `ReplacingMergeTree`, where the key also decides which rows are the same row.
-- The queries run on one thread. On a server with many threads, a query with `LIMIT` that stops early may read more rows than chordin reports.
+- The queries run on one thread. On a server with many threads, a query with `LIMIT` that stops early may read more rows than chordin reports. On a sample, such a query reads a larger share than it reads of the full table, and a note names it.
 - A time without a zone, like `'2026-01-02 03:00:00'`, is read as UTC. If your server runs in another zone, such a query can read other rows in the trial.
 - `chordin pull` reads the query log through the cluster named `default`, which ClickHouse Cloud and the stock server configuration have. Other cluster names are not supported.
 
