@@ -436,11 +436,14 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
 
     unaffected(out, a, improved);
 
+    // A change that rounds to nothing is left out: "(-0%)" says nothing.
     let growth = if today.bytes_on_disk > 0 {
-        format!(
-            " ({:+.0}%)",
-            (best.bytes_on_disk as f64 / today.bytes_on_disk as f64 - 1.0) * 100.0
-        )
+        let percent = (best.bytes_on_disk as f64 / today.bytes_on_disk as f64 - 1.0) * 100.0;
+        if percent.round() == 0.0 {
+            String::new()
+        } else {
+            format!(" ({:+.0}%)", percent)
+        }
     } else {
         String::new()
     };
@@ -504,7 +507,8 @@ fn unaffected(out: &mut String, a: &Analysis, improved: bool) {
         } else {
             ("The others read", "of the table on average")
         };
-        text.push_str(&if improved {
+        // Two shares that print the same are not one "instead of" the other.
+        text.push_str(&if improved && pct(best) != pct(today) {
             format!(
                 " {} {} {} instead of {}.",
                 others,
@@ -1003,6 +1007,38 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
+    }
+
+    #[test]
+    fn figures_that_print_the_same_are_not_set_against_each_other() {
+        // (b) reads a little less than today's (a): 6.3% against 6.7%. Over the one query
+        // an ordering changes, both print as 13%, and the two tables are the same size.
+        let outcome = crate::report::tests::outcome(
+            &[
+                "SELECT 1 FROM d.t LIMIT 0",
+                "SELECT count() FROM d.t WHERE b = 1",
+            ],
+            &[
+                (&["a"], &[0, 134], 10),
+                (&[], &[0, 1000], 10),
+                (&["b"], &[0, 126], 10),
+            ],
+        );
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        for expected in [
+            "best   ORDER BY (b)",
+            "(q1). The other one reads\n  13% of the table.\n",
+            "On disk these rows take 10 B today and 10 B under the best ordering.",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing {:?} in:\n{}",
+                expected,
+                text
+            );
+        }
+        assert!(!text.contains("instead of 13%"), "{}", text);
+        assert!(!text.contains("0%)"), "{}", text);
     }
 
     #[test]
