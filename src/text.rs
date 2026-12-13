@@ -68,6 +68,36 @@ fn plain(text: impl Into<String>) -> Cell {
     cell(text, Tone::Plain)
 }
 
+/// Columns the text takes on a terminal: two for a character that is drawn wide, as
+/// Japanese, Chinese and Korean text and full-width forms are, and one for any other.
+fn width(text: &str) -> usize {
+    text.chars()
+        .map(|c| {
+            let wide = matches!(
+                u32::from(c),
+                0x1100..=0x115F
+                    | 0x2E80..=0x303E
+                    | 0x3041..=0x33FF
+                    | 0x3400..=0x4DBF
+                    | 0x4E00..=0x9FFF
+                    | 0xA000..=0xA4CF
+                    | 0xAC00..=0xD7A3
+                    | 0xF900..=0xFAFF
+                    | 0xFE30..=0xFE4F
+                    | 0xFF00..=0xFF60
+                    | 0xFFE0..=0xFFE6
+                    | 0x1F300..=0x1F64F
+                    | 0x20000..=0x3FFFD
+            );
+            if wide {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 /// Pads the cells into columns. Widths are taken from the text alone, the color goes on
 /// afterwards, so the columns line up with and without it.
 fn render_table(rows: &[Vec<Cell>], left_aligned: &[usize], indent: &str, style: Style) -> String {
@@ -76,7 +106,7 @@ fn render_table(rows: &[Vec<Cell>], left_aligned: &[usize], indent: &str, style:
         .map(|c| {
             rows.iter()
                 .filter_map(|r| r.get(c))
-                .map(|cell| cell.text.chars().count())
+                .map(|cell| width(&cell.text))
                 .max()
                 .unwrap_or(0)
         })
@@ -88,7 +118,7 @@ fn render_table(rows: &[Vec<Cell>], left_aligned: &[usize], indent: &str, style:
             if c > 0 {
                 line.push_str("  ");
             }
-            let pad = " ".repeat(widths[c] - cell.text.chars().count());
+            let pad = " ".repeat(widths[c] - width(&cell.text));
             let text = style.paint(cell.tone, &cell.text);
             if left_aligned.contains(&c) {
                 line.push_str(&text);
@@ -119,12 +149,20 @@ fn bar(share: f64, width: usize) -> String {
 }
 
 pub(crate) fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let cut: String = text.chars().take(max - 1).collect();
-        format!("{}…", cut.trim_end())
+    if width(text) <= max {
+        return text.to_string();
     }
+    // As many characters as leave a column for the ellipsis.
+    let mut cut = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        used += width(c.encode_utf8(&mut [0; 4]));
+        if used >= max {
+            break;
+        }
+        cut.push(c);
+    }
+    format!("{}…", cut.trim_end())
 }
 
 /// Breaks prose into lines of `width` characters at most.
@@ -132,7 +170,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+        if !line.is_empty() && self::width(&line) + 1 + self::width(word) > width {
             lines.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
@@ -1116,5 +1154,26 @@ mod tests {
     fn wrapping() {
         assert_eq!(wrap("one two three four", 9), ["one two", "three", "four"]);
         assert_eq!(shorten("WHERE a = 1 AND b = 2", 12), "WHERE a = 1…");
+        assert_eq!(shorten("WHERE a = 1", 11), "WHERE a = 1");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(width("town"), 4);
+        assert_eq!(width("都市"), 4);
+        assert_eq!(width("ｶﾅ"), 2);
+        assert_eq!(width("WHERE `都市` = '東京'"), 21);
+        let rows = vec![
+            vec![plain("q1"), plain("WHERE `都市` = 1"), plain("8%")],
+            vec![plain("q2"), plain("WHERE town = 12"), plain("12%")],
+        ];
+        // The percentages end in the same column on a terminal.
+        assert_eq!(
+            render_table(&rows, &[0, 1], "", Style { color: false }),
+            "q1  WHERE `都市` = 1   8%\nq2  WHERE town = 12   12%\n"
+        );
+        // Ten columns: four wide characters, one narrow one, and the ellipsis.
+        assert_eq!(shorten("都市都市都市", 10), "都市都市…");
+        assert_eq!(wrap("都市 都市 town", 9), ["都市 都市", "town"]);
     }
 }
