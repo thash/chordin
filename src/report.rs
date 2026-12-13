@@ -269,6 +269,24 @@ pub struct QueryChange {
     pub best_projections: Vec<String>,
 }
 
+/// A query that reads no more rows under the best ordering than under today's and still
+/// took much longer in its trial. The rows read do not show what a query gets from rows
+/// that already lie in the order it needs: a sort or a window that follows today's key
+/// has to sort under another one.
+#[derive(Debug, Clone, Serialize)]
+pub struct Slower {
+    pub query: String,
+    /// Time of the query in the trial under today's ordering, and under the best one.
+    pub current_ms: u64,
+    pub best_ms: u64,
+}
+
+/// A query counts as slower when it took at least this many times as long...
+const SLOWER_BY: f64 = 2.0;
+/// ...and at least this many milliseconds longer. A busy machine adds less than this to
+/// one run of a query.
+const SLOWER_MS: u64 = 100;
+
 /// Everything the reports say about a run, worked out once.
 #[derive(Debug, Clone)]
 pub struct Analysis {
@@ -299,6 +317,8 @@ pub struct Analysis {
     /// The read share over the other queries, under the current and under the best
     /// ordering. None when no query is unaffected, or all of them are.
     pub rest_share: Option<(f64, f64)>,
+    /// Queries the best ordering makes slower without making them read more: see [`Slower`].
+    pub slower: Vec<Slower>,
 }
 
 impl Analysis {
@@ -425,6 +445,33 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
             (share(|q| q.current_rows), share(|q| q.best_rows))
         });
 
+    // The times are one machine's, so they only point at what to time on the real table.
+    // A query that reads more is left out: the report shows that already.
+    let slower: Vec<Slower> = outcome
+        .queries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, query)| {
+            let (today, new) = (
+                &outcome.trials[current].queries[i],
+                &outcome.trials[best].queries[i],
+            );
+            let no_more_rows = new.read_rows as f64 <= today.read_rows as f64 * NOTICEABLE;
+            let took_longer = new.duration_ms as f64 >= today.duration_ms as f64 * SLOWER_BY
+                && new.duration_ms >= today.duration_ms + SLOWER_MS;
+            (best != current
+                && today.error.is_none()
+                && new.error.is_none()
+                && no_more_rows
+                && took_longer)
+                .then(|| Slower {
+                    query: query.label.clone(),
+                    current_ms: today.duration_ms,
+                    best_ms: new.duration_ms,
+                })
+        })
+        .collect();
+
     Ok(Analysis {
         order,
         scores,
@@ -439,6 +486,7 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
         bytes_with_projections: measured.map(|check| check.trial.bytes_on_disk),
         unaffected,
         rest_share,
+        slower,
     })
 }
 
@@ -942,6 +990,44 @@ pub(crate) mod tests {
         large.total_rows = 1_000_000;
         assert_eq!((pct(1e-6).as_str(), pct(0.0).as_str()), ("<0.01%", "0%"));
         assert_eq!(ranking(&large), [1, 0]);
+    }
+
+    #[test]
+    fn names_the_queries_that_take_longer_without_reading_more() {
+        let mut outcome = outcome(
+            &[
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT a, row_number() OVER (PARTITION BY a ORDER BY c) FROM d.t",
+                "SELECT count() FROM d.t WHERE a = 1",
+                "SELECT sum(c) FROM d.t",
+            ],
+            &[
+                (&["a"], &[1000, 1000, 10, 1000], 10),
+                (&["b"], &[10, 1000, 500, 1000], 10),
+            ],
+        );
+        let times = |outcome: &mut Outcome, trial: usize, ms: [u64; 4]| {
+            for (metric, ms) in outcome.trials[trial].queries.iter_mut().zip(ms) {
+                metric.duration_ms = ms;
+            }
+        };
+        // Under (b), q2 reads the same rows and takes four times as long. q3 takes longer
+        // too, and reads more, which the report shows anyway. q4 is 60 ms slower: too
+        // little to tell from one run.
+        times(&mut outcome, 0, [120, 110, 2, 40]);
+        times(&mut outcome, 1, [3, 450, 300, 100]);
+        let a = analyze(&outcome).unwrap();
+        assert_eq!(a.best, 1);
+        assert_eq!(a.slower.len(), 1);
+        assert_eq!(a.slower[0].query, "q2");
+        assert_eq!((a.slower[0].current_ms, a.slower[0].best_ms), (110, 450));
+
+        // Nothing to say when the table stays as it is.
+        times(&mut outcome, 1, [3000, 450, 300, 100]);
+        outcome.trials[1].queries[0].read_rows = 1000;
+        let a = analyze(&outcome).unwrap();
+        assert_eq!(a.best, a.current);
+        assert!(a.slower.is_empty());
     }
 
     #[test]

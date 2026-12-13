@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::report::{
-    analyze, copy_name, copy_sql, hint_names, projection_sql, score, table_name, times_less,
+    analyze, copy_name, copy_sql, hint_names, projection_sql, score, table_name, times_less, Slower,
 };
 use crate::run::{Outcome, ProjectionCheck, RunInfo};
 use crate::schema::Table;
@@ -19,7 +19,7 @@ use crate::workload::{valid_weight, Query, MAX_WEIGHT};
 
 const FORMAT: &str = "chordin-record/1";
 
-const HOW_TO_READ: [&str; 11] = [
+const HOW_TO_READ: [&str; 12] = [
     "summary holds the conclusions; everything in it is derived from trials and can be recomputed",
     "read_share: share of the table's rows the queries read under an ordering, averaged over the queries by weight (0.27 = 27%); lower is better and the ranking sorts by it",
     "trials: one line per ordering, best first; orderings whose read_share prints the same are a tie, which goes to the ordering the table has today, then to the shorter key, then to the smaller table on disk",
@@ -29,6 +29,7 @@ const HOW_TO_READ: [&str; 11] = [
     "bytes_on_disk and every row count are those of the trial tables, which hold run.sample_rows rows; when run.table_rows is set the data file is a sample and granules were shrunk to run.granule_rows rows to keep pruning as fine as on the real table; read shares measured that way carry over to the real table, the difference in bytes_on_disk between two orderings does not, because the real table has longer runs of equal values to compress",
     "duration_ms is wall time on the machine that ran the trials, single-threaded; it is not used for the ranking",
     "summary.unaffected_queries: queries that read about the same under every ordering tried (the most any ordering reads is within 5% of the least), so no sort key over these columns changes them; summary.read_share_of_the_rest is the read share over the other queries, under the current and the best ordering",
+    "summary.slower_in_trials, when present: queries that read no more rows under the best ordering than under the current one and still took at least twice as long, and at least 100 ms longer, in their trial; duration_ms is wall time on one machine, so this names what to time on the real table and measures nothing; a sort or a window that follows the current key is work the rows read do not show",
     "summary.projection_candidates: queries the best ordering leaves expensive although the index of another ordering serves them; when projection_trial is present, chordin built the table under the best ordering with the projections in projection_trial.projections and ran the queries on it; a query that ClickHouse did not read from its projection is not a candidate, and a note names it; read_share_with_projection, summary.read_share_with_projections and summary.bytes_on_disk_with_projections are measured on that table; without projection_trial, read_share_with_projections is put together from separate trials",
     "chordin show <this file> prints the report for people again without running anything",
 ];
@@ -101,6 +102,9 @@ struct Summary {
     queries: Vec<QuerySummary>,
     unaffected_queries: Vec<String>,
     read_share_of_the_rest: Option<RestShare>,
+    /// Queries that took much longer under the best ordering without reading more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slower_in_trials: Vec<Slower>,
     projection_candidates: Vec<ProjectionCandidate>,
     read_share_with_projections: Option<f64>,
     /// Size of the table that was built with the projections.
@@ -235,6 +239,7 @@ pub fn write(outcome: &Outcome) -> Result<String> {
             current: share(current),
             best: share(best),
         }),
+        slower_in_trials: a.slower.clone(),
         projection_candidates: a
             .hints
             .iter()

@@ -93,6 +93,13 @@ columns or all of them, and a full scan takes more or less time as the order of 
 changes. [datasets.md](datasets.md#run-time) has runs in which the queries read fewer rows
 and took about as long in total as before.
 
+One case is worth a line in the report. A sort or a window function that follows the key
+the table has today gets its rows in the order it needs. Under another key it reads the
+same rows and has to sort them. When a query reads no more rows under the best ordering
+and took at least twice as long in its trial, and at least 100 ms longer, the report names
+it under the statements that rebuild the table. The times are those of one machine, so
+this says which queries to time first and does not move the ranking.
+
 A query that fails under the current ordering leaves the workload, with a note. This is
 what happens to a query that joins a table you did not provide. A query that fails under
 another ordering counts as reading the whole table there. A query with

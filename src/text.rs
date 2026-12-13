@@ -4,8 +4,9 @@
 use anyhow::Result;
 
 use crate::report::{
-    analyze, copy_caveats, copy_name, copy_sql, factor, hint_names, human_bytes, human_seconds,
-    label_ranges, pct, projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
+    analyze, and_list, copy_caveats, copy_name, copy_sql, factor, hint_names, human_bytes,
+    human_seconds, label_ranges, pct, projection_sql, table_name, thousands, times_less, Analysis,
+    NOTICEABLE,
 };
 use crate::run::Outcome;
 use crate::schema::render_key;
@@ -771,6 +772,28 @@ fn ranking(out: &mut String, outcome: &Outcome, a: &Analysis, top: usize, style:
     }
 }
 
+/// A sentence that names the queries that took much longer in their trial under the best
+/// ordering although they read no more rows there. None when there is no such query.
+fn slower(a: &Analysis) -> Option<String> {
+    if a.slower.is_empty() {
+        return None;
+    }
+    let labels: Vec<&str> = a.slower.iter().map(|s| s.query.as_str()).collect();
+    let one = labels.len() == 1;
+    let (today, best): (u64, u64) = a
+        .slower
+        .iter()
+        .fold((0, 0), |(t, b), s| (t + s.current_ms, b + s.best_ms));
+    Some(format!(
+        "{} {} no more rows under the best ordering, and took {} ms in the trial against {} ms under today's. A sort or a window that follows today's key is work the rows read do not show: time {} first.",
+        and_list(&labels),
+        if one { "reads" } else { "read" },
+        thousands(best),
+        thousands(today),
+        if one { "this query" } else { "these queries" },
+    ))
+}
+
 fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     let improved = a.best != a.current;
     if !improved && a.hints.is_empty() {
@@ -786,11 +809,13 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
             "Build the table again under the best ordering, next to the one you have, and time your queries on both. chordin ranks by rows read, and run time does not always follow:",
         );
         sql_block(out, &copy_sql(&outcome.table, &best.key), style);
-        let caveats = copy_caveats(&outcome.table, &best.key);
-        for caveat in &caveats {
-            prose(out, caveat);
+        // What to know about the copy before building it, and which queries to time first.
+        let mut after = copy_caveats(&outcome.table, &best.key);
+        after.extend(slower(a));
+        for paragraph in &after {
+            prose(out, paragraph);
         }
-        if !caveats.is_empty() && !a.hints.is_empty() {
+        if !after.is_empty() && !a.hints.is_empty() {
             out.push('\n');
         }
         copy_name(&outcome.table)
@@ -1165,6 +1190,42 @@ mod tests {
         }
         assert!(!text.contains("instead of 13%"), "{}", text);
         assert!(!text.contains("0%)"), "{}", text);
+    }
+
+    #[test]
+    fn says_which_queries_took_longer_without_reading_more() {
+        let mut outcome = crate::report::tests::outcome(
+            &[
+                "SELECT count() FROM d.t WHERE b = 1",
+                "SELECT a, row_number() OVER (PARTITION BY a ORDER BY c) FROM d.t",
+                "SELECT a, max(c) OVER (PARTITION BY a) FROM d.t",
+            ],
+            &[
+                (&["a"], &[1000, 1000, 1000], 10),
+                (&["b"], &[10, 1000, 1000], 10),
+            ],
+        );
+        let times = |outcome: &mut Outcome, trial: usize, ms: [u64; 3]| {
+            for (metric, ms) in outcome.trials[trial].queries.iter_mut().zip(ms) {
+                metric.duration_ms = ms;
+            }
+        };
+        times(&mut outcome, 0, [120, 110, 90]);
+        times(&mut outcome, 1, [3, 450, 95]);
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        let expected = "  q2 reads no more rows under the best ordering, and took 450 ms in the trial against 110 ms\n  under today's. A sort or a window that follows today's key is work the rows read do not\n  show: time this query first.\n";
+        assert!(text.contains(expected), "{}", text);
+
+        times(&mut outcome, 1, [3, 450, 1200]);
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        let expected = "  q2 and q3 read no more rows under the best ordering, and took 1,650 ms in the trial against\n  200 ms under today's.";
+        assert!(text.contains(expected), "{}", text);
+        assert!(text.contains("time these queries first."), "{}", text);
+
+        // Times that differ by less say nothing.
+        times(&mut outcome, 1, [3, 150, 95]);
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(!text.contains("no more rows"), "{}", text);
     }
 
     #[test]

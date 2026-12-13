@@ -47,6 +47,7 @@ which is smaller than the table's own when `--table-rows` says the data file is 
 | `queries` | Per query: the rows and the share it reads under the current and the best ordering, the ordering under which it reads least, and the projections of the table it is read from under the best ordering (`best_reads_projections`) |
 | `unaffected_queries` | Queries that read about the same under every ordering tried |
 | `read_share_of_the_rest` | The same share over the other queries, under the current and the best ordering |
+| `slower_in_trials` | Present when a query reads no more rows under the best ordering than under the current one and took at least twice as long, and at least 100 ms longer, in its trial: the query, `current_ms` and `best_ms` |
 | `projection_candidates` | Queries the best ordering leaves expensive, the ordering that serves each, the share the query reads with the projection (`read_share_with_projection`), and the statements that add it |
 | `read_share_with_projections`, `bytes_on_disk_with_projections` | Share of rows read and size of the table with those projections, measured on `projection_trial` |
 | `rebuild_sql` | Statements that build the table again under the best ordering |
