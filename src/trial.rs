@@ -14,9 +14,10 @@ use crate::sql::{quote_ident, quote_str};
 use crate::workload::{first_line, Query};
 
 /// How a trial is measured, in words, for the record.
-pub const METHOD: [&str; 5] = [
+pub const METHOD: [&str; 6] = [
     "every ordering gets its own table: a single-threaded INSERT that keeps the row order of the data file and sorts as many rows in one block as memory allows, then OPTIMIZE TABLE ... FINAL when that left several parts in a partition or the engine merges rows by their key; the same inputs build the same table byte for byte",
     "the queries run unmodified with max_threads = 1 and use_query_condition_cache = 0, which makes the rows read the same on every run",
+    "clickhouse-local runs in the time zone UTC, whatever the zone of the machine: a time written without a zone, in a query or in the data file, is read as UTC",
     "read_rows, read_bytes and marks (ProfileEvents['SelectedMarks']) come from system.query_log",
     "a query that fails under an ordering is charged the whole table for that ordering",
     "projection_trial, when present: the table under the best ordering built once more, the same way, with the projections of summary.projection_candidates defined before the INSERT; what the queries read with a projection is measured on it",

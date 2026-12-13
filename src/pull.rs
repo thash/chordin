@@ -383,12 +383,14 @@ impl Pulled {
             words.push("--table-rows".into());
             words.push(self.info.rows.to_string());
         }
-        // The times in the queries were written for the server's zone.
-        if !self.info.server_timezone.is_empty() {
-            words.push("--timezone".into());
-            words.push(shell_word(&self.info.server_timezone));
-        }
         words
+    }
+
+    /// `chordin try` reads a time without a zone as UTC. True when the server reads it in
+    /// another zone, so that such a time in a query means another moment locally.
+    fn other_zone(&self) -> bool {
+        let zone = self.info.server_timezone.as_str();
+        !(zone.is_empty() || zone == "UTC" || zone == "Etc/UTC")
     }
 }
 
@@ -731,6 +733,18 @@ pub fn render(pulled: &Pulled, style: Style) -> String {
             end
         ));
     }
+    if pulled.other_zone() {
+        out.push('\n');
+        dim(
+            &mut out,
+            format!(
+                "  The server's time zone is {}, and chordin try reads times as UTC. A query that\n  \
+                 compares a time with a constant, like '2026-01-02 03:00:00', can read other rows\n  \
+                 in the trial than it reads on the server.",
+                sql::printable(&pulled.info.server_timezone)
+            ),
+        );
+    }
     out
 }
 
@@ -888,7 +902,7 @@ mod tests {
         assert_eq!(
             pulled.next_command().join(" "),
             "chordin try --schema 'my dir/schema.sql' --data 'my dir/sample.parquet' \
-             --queries 'my dir/queries.sql' --table-rows 30000000 --timezone UTC"
+             --queries 'my dir/queries.sql' --table-rows 30000000"
         );
         let text = render(&pulled, Style { color: false });
         assert!(text.contains("pull db.events  ·  ClickHouse 26.8.1"));
@@ -896,8 +910,15 @@ mod tests {
         assert!(text.contains("1 query, 40 runs in the last 30 days"));
         assert!(text.contains("  40×  WHERE a = 1\n"));
         assert!(text.contains("left out: 1 query shape that read other tables as well"));
-        assert!(text.contains("      --table-rows 30000000 \\\n"));
-        assert!(text.contains("      --timezone UTC\n"));
+        assert!(text.contains("      --table-rows 30000000\n"));
+        assert!(!text.contains("time zone"));
+
+        // A server in another zone: the report says what that means for the trial.
+        pulled.info.server_timezone = "Asia/Tokyo".to_string();
+        let text = render(&pulled, Style { color: false });
+        assert!(text
+            .contains("The server's time zone is Asia/Tokyo, and chordin try reads times as UTC."));
+        pulled.info.server_timezone = "UTC".to_string();
 
         // The whole table: no --table-rows. No queries: the report says what to do.
         pulled.sample_rows = 30_000_000;

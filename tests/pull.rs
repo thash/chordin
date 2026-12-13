@@ -221,11 +221,7 @@ fn pulls_a_table_and_tries_it() {
     // The files are what `chordin try` takes, and the query written against the bare
     // table name runs in the trial tables.
     let command = pulled.next_command();
-    let zone = pulled.info.server_timezone.clone();
-    assert_eq!(
-        command[command.len() - 4..],
-        ["--table-rows", "300000", "--timezone", zone.as_str()]
-    );
+    assert_eq!(command[command.len() - 2..], ["--table-rows", "300000"]);
     let outcome = try_orderings(&TryOptions {
         schema: out.join("schema.sql"),
         data: out.join("sample.parquet"),
@@ -236,7 +232,6 @@ fn pulls_a_table_and_tries_it() {
         max_trials: 400,
         runs: 1,
         table_rows: Some(pulled.info.rows),
-        timezone: Some(zone),
         work_dir: Some(server.dir.clone()),
         keep: false,
         clickhouse: bin.clone(),

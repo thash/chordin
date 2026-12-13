@@ -28,8 +28,7 @@ next
       --schema default.uk_prices_3/schema.sql \
       --data default.uk_prices_3/sample.parquet \
       --queries default.uk_prices_3/queries.sql \
-      --table-rows 30033202 \
-      --timezone UTC
+      --table-rows 30033202
 ```
 
 That pull took about 7 seconds. chordin only reads from the server.
@@ -83,7 +82,7 @@ GRANT REMOTE ON *.* TO chordin_ro;  -- to read the query log of every replica
 | `schema.sql` | The output of `SHOW CREATE TABLE` |
 | `sample.parquet` | About `--sample-rows` rows, taken evenly from the whole table |
 | `queries.sql` | One statement per query shape, with its number of runs as `-- weight: N` |
-| `table.json` | Rows in the table, the sampling rate, the server's version and time zone. The `chordin try` command that pull prints carries both the row count and the zone |
+| `table.json` | Rows in the table, the sampling rate, the server's version and time zone. The `chordin try` command that pull prints carries the row count |
 | `query_log.jsonl` | The rows `queries.sql` was made from, one per query shape |
 | `pull.sql` | The script that ran on the server |
 
@@ -244,5 +243,8 @@ its notes.
 - The query log holds what the server has kept. A statement older than the log's `TTL` is
   gone, and so is one that ran while the query log was off. The server writes the log in
   batches, so the statements of the last seconds before a pull can be missing too.
+- `chordin try` reads a time without a zone as UTC. When the server's zone is another one,
+  pull says so: a query that compares a time with a constant can then read other rows in
+  the trial than on the server.
 - The trial tables are built by your local `clickhouse`, which can be a newer version than
   the server. What a query reads can differ between versions.

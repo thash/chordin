@@ -27,8 +27,6 @@ pub struct TryOptions {
     pub runs: usize,
     /// Rows in the real table, when the data file is a sample of it.
     pub table_rows: Option<u64>,
-    /// The time zone of the server the queries ran on. None: the zone of this machine.
-    pub timezone: Option<String>,
     /// Where the directory of the run is created. None: the system temp directory.
     pub work_dir: Option<PathBuf>,
     /// Leave the directory of the run in place.
@@ -58,9 +56,6 @@ pub struct RunInfo {
     pub table_rows: Option<u64>,
     /// Rows per granule in the trial tables.
     pub granule_rows: u64,
-    /// The `--timezone` given: the zone the trial tables and the queries ran in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
 }
 
 #[derive(Clone)]
@@ -303,7 +298,7 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0));
-    let local = Local::new(&opts.clickhouse, work, opts.timezone.as_deref())?;
+    let local = Local::new(&opts.clickhouse, work)?;
     let clickhouse = local.version()?;
     let table = Table::load(&local, work, &opts.schema, opts.table.as_deref())?;
     let (queries, mut notes) = workload::load(&opts.queries)?;
@@ -340,12 +335,6 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
                 granule_rows, base, sample_rows, table_rows
             ));
         }
-    }
-    if let Some(zone) = &opts.timezone {
-        notes.push(format!(
-            "the trial tables and the queries ran in the time zone {}, given with --timezone",
-            zone
-        ));
     }
     let progress = if opts.quiet {
         Progress::Quiet
@@ -640,7 +629,6 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             runs: opts.runs,
             table_rows: opts.table_rows,
             granule_rows,
-            timezone: opts.timezone.clone(),
         },
         table: table.clone(),
         queries: runner.bench.queries().to_vec(),

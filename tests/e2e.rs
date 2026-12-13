@@ -83,7 +83,6 @@ impl Fixture {
             max_trials: 400,
             runs: 1,
             table_rows,
-            timezone: None,
             work_dir: Some(self.dir.join("work")),
             keep: false,
             clickhouse: self.bin.clone(),
@@ -509,7 +508,7 @@ fn drops_a_projection_clickhouse_does_not_use() {
 }
 
 #[test]
-fn reads_times_in_the_given_time_zone() {
+fn reads_times_as_utc_on_any_machine() {
     let Some(bin) = clickhouse() else { return };
     let fixture = Fixture::new("timezone", bin.clone());
     // One row per minute for ten days, the last one at 2024-01-10 23:59 UTC.
@@ -537,55 +536,39 @@ fn reads_times_in_the_given_time_zone() {
         "CREATE TABLE shop.ticks (id UInt64, at DateTime) ENGINE = MergeTree ORDER BY at \
          SETTINGS index_granularity = 60;\n",
     );
-    // The last three hours on a server in UTC. In Tokyo the same text means nine hours
-    // earlier, and the query reads twelve hours.
+    // The last three hours of the ten days, when the text is read as UTC. Read as Tokyo
+    // time it would mean nine hours earlier, and the query would read twelve hours.
     let queries = fixture.write(
         "ticks-queries.sql",
         "SELECT sum(id) FROM shop.ticks WHERE at >= '2024-01-10 21:00:00';\n",
     );
-    let share_in = |zone: &str| {
-        let outcome = try_orderings(&TryOptions {
-            data: ticks.clone(),
-            timezone: Some(zone.to_string()),
-            work_dir: Some(fixture.dir.join(format!("work-{}", zone.replace('/', "-")))),
-            ..fixture.options(&schema, &queries, None)
-        })
-        .unwrap();
-        assert_eq!(outcome.run.timezone.as_deref(), Some(zone));
-        assert!(
-            outcome.notes.iter().any(|n| n.contains(zone)),
-            "{:?}",
-            outcome.notes
-        );
-        let today = outcome
-            .trials
-            .iter()
-            .find(|t| t.key == outcome.current)
+    let share_on_a_machine_in = |zone: &str| {
+        let run = Command::new(env!("CARGO_BIN_EXE_chordin"))
+            .env("TZ", zone)
+            .arg("try")
+            .arg("--schema")
+            .arg(&schema)
+            .arg("--data")
+            .arg(&ticks)
+            .arg("--queries")
+            .arg(&queries)
+            .arg("--clickhouse")
+            .arg(&bin)
+            .arg("--work-dir")
+            .arg(fixture.dir.join(format!("work-{}", zone.replace('/', "-"))))
+            .args(["--json", "--quiet"])
+            .output()
             .unwrap();
-        report::score(today, &outcome.queries, outcome.total_rows)
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let record: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        record["summary"]["current"]["read_share"].as_f64().unwrap()
     };
-    let utc = share_in("UTC");
-    let tokyo = share_in("Asia/Tokyo");
-    assert!(utc < 0.02, "in UTC the query reads {}", utc);
-    assert!(
-        tokyo > 2.0 * utc,
-        "in Tokyo the query reads {}, in UTC {}",
-        tokyo,
-        utc
-    );
-
-    // A zone clickhouse does not know is refused before anything runs.
-    let error = try_orderings(&TryOptions {
-        data: ticks.clone(),
-        timezone: Some("Nope/Zone".to_string()),
-        work_dir: Some(fixture.dir.join("work-unknown")),
-        ..fixture.options(&schema, &queries, None)
-    })
-    .err()
-    .unwrap();
-    assert!(
-        error.to_string().contains("does not know this time zone"),
-        "{}",
-        error
-    );
+    let utc = share_on_a_machine_in("UTC");
+    let tokyo = share_on_a_machine_in("Asia/Tokyo");
+    assert!(utc < 0.02, "the query reads {}", utc);
+    assert_eq!(utc, tokyo);
 }
