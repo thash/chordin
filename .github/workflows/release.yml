@@ -1,0 +1,125 @@
+# Builds the chordin binaries and, on a version tag, publishes them.
+#
+# Pushing a tag such as v0.2.0 creates a GitHub Release with one tarball per platform,
+# SHA256SUMS and chordin.rb, the Homebrew formula for that release. The formula is also
+# pushed to thash/homebrew-tap when the TAP_TOKEN secret is set.
+#
+# Running the workflow by hand (Actions > release > Run workflow) is a dry run: it builds
+# and packages, keeps the tarballs as workflow artifacts and publishes nothing.
+#
+# packaging/README.md has the release steps.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          # The Linux binaries link musl statically, so they run on any distribution.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      # Pinned to a commit: a tag can be moved. The build needs no token after this step.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - name: Install the Rust target
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Run the binary
+        run: |
+          file "target/$TARGET/release/chordin"
+          "target/$TARGET/release/chordin" --version
+
+      - name: Package
+        run: |
+          mkdir stage dist
+          cp "target/$TARGET/release/chordin" LICENSE README.md stage/
+          tar -C stage -czf "dist/chordin-$TARGET.tar.gz" chordin LICENSE README.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chordin-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the checksums and the Homebrew formula
+        run: |
+          (cd dist && sha256sum chordin-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          packaging/homebrew/render.sh "${GITHUB_REF_NAME#v}" dist/SHA256SUMS > dist/chordin.rb
+          cat dist/chordin.rb
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+
+      - name: Update the Homebrew tap
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::TAP_TOKEN is not set. Copy chordin.rb from the release to thash/homebrew-tap as Formula/chordin.rb."
+            exit 0
+          fi
+          gh auth setup-git
+          git clone --depth 1 https://github.com/thash/homebrew-tap.git tap
+          cp dist/chordin.rb tap/Formula/chordin.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/chordin.rb
+          if git diff --cached --quiet; then
+            echo "Formula/chordin.rb is already up to date"
+          else
+            git commit -m "chordin ${GITHUB_REF_NAME#v}"
+            git push
+          fi

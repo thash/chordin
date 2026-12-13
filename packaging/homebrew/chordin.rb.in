@@ -1,16 +1,31 @@
-# Homebrew formula for chordin: installs the binary built by the release workflow.
+# Homebrew formula for chordin: installs the binary that the release workflow built.
 #
-# This file is a template. The release workflow fills in @VERSION@ and @SHA256@ and
-# attaches the result to the GitHub Release as chordin.rb. That file goes into the tap
-# repository as Formula/chordin.rb.
+# This file is a template. packaging/homebrew/render.sh fills in the version and the
+# checksums, and the result goes to thash/homebrew-tap as Formula/chordin.rb.
 class Chordin < Formula
-  desc "Brute-force ORDER BY candidates for a ClickHouse table, locally"
+  desc "Try every ORDER BY for a ClickHouse table on a local sample"
   homepage "https://github.com/thash/chordin"
-  url "https://github.com/thash/chordin/releases/download/v@VERSION@/chordin-@VERSION@-universal-apple-darwin.tar.gz"
-  sha256 "@SHA256@"
+  version "@VERSION@"
   license "Apache-2.0"
 
-  depends_on :macos
+  on_macos do
+    depends_on arch: :arm64
+
+    if Hardware::CPU.arm?
+      url "https://github.com/thash/chordin/releases/download/v#{version}/chordin-aarch64-apple-darwin.tar.gz"
+      sha256 "@SHA256_AARCH64_APPLE_DARWIN@"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/thash/chordin/releases/download/v#{version}/chordin-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "@SHA256_AARCH64_UNKNOWN_LINUX_MUSL@"
+    elsif Hardware::CPU.intel?
+      url "https://github.com/thash/chordin/releases/download/v#{version}/chordin-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "@SHA256_X86_64_UNKNOWN_LINUX_MUSL@"
+    end
+  end
 
   def install
     bin.install "chordin"
@@ -18,9 +33,9 @@ class Chordin < Formula
 
   def caveats
     <<~EOS
-      chordin runs `clickhouse local`, so it needs the clickhouse binary on PATH
-      (or its location in --clickhouse / CHORDIN_CLICKHOUSE):
-        brew install --cask clickhouse
+      chordin runs the `clickhouse` binary. It looks for it on PATH, or where
+      --clickhouse-path says. To install it:
+        https://clickhouse.com/docs/install
     EOS
   end
 
