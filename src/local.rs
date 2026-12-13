@@ -16,6 +16,15 @@ const CONFIG: &str = r#"<clickhouse>
 </clickhouse>
 "#;
 
+/// What a ClickHouse server writes to `metadata/system.sql` in its data directory.
+/// Before 26.11, clickhouse-local kept the `system` database in memory unless this file was
+/// already there: the rows of the query log reached the disk, the definition of the table
+/// did not, and the next process failed with "Unknown table expression identifier
+/// 'system.query_log'" (https://github.com/ClickHouse/ClickHouse/pull/130960).
+/// From 26.11 on clickhouse-local writes the file itself, with a UUID of its own.
+const SYSTEM_DATABASE: &str =
+    "ATTACH DATABASE _ UUID '90519538-2585-49dd-a639-17b6ad9135db'\nENGINE = Atomic\n";
+
 pub enum Mode {
     /// Stop at the first failing statement and return what the script printed.
     Strict,
@@ -85,6 +94,13 @@ impl Local {
         let script_file = data_dir.with_extension("sql");
         std::fs::write(&script_file, script)
             .with_context(|| format!("could not write {}", script_file.display()))?;
+        let metadata = data_dir.join("metadata");
+        let system = metadata.join("system.sql");
+        if !system.exists() {
+            std::fs::create_dir_all(&metadata)
+                .and_then(|_| std::fs::write(&system, SYSTEM_DATABASE))
+                .with_context(|| format!("could not write {}", system.display()))?;
+        }
         let mut cmd = self.command();
         cmd.arg("--path")
             .arg(data_dir)
