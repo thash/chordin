@@ -89,11 +89,25 @@ impl Local {
     }
 
     /// Runs `script` against the database stored in `data_dir` (created on first use).
-    /// The script is written next to the directory as `<data_dir>.sql`.
+    /// `<data_dir>.sql`, next to the directory, collects every script that ran against it,
+    /// in the order they ran: with `--keep` that file shows how a trial table was built
+    /// and measured.
     pub fn run(&self, data_dir: &Path, script: &str, mode: Mode) -> Result<String> {
-        let script_file = data_dir.with_extension("sql");
+        let history = data_dir.with_extension("sql");
+        let earlier = std::fs::read_to_string(&history).unwrap_or_default();
+        let separator = if earlier.is_empty() { "" } else { "\n" };
+        std::fs::write(&history, format!("{}{}{}", earlier, separator, script))
+            .with_context(|| format!("could not write {}", history.display()))?;
+        // clickhouse-local runs the one script; the file goes away once it has.
+        let script_file = data_dir.with_extension("run.sql");
         std::fs::write(&script_file, script)
             .with_context(|| format!("could not write {}", script_file.display()))?;
+        let result = self.run_file(data_dir, &script_file, mode);
+        let _ = std::fs::remove_file(&script_file);
+        result
+    }
+
+    fn run_file(&self, data_dir: &Path, script_file: &Path, mode: Mode) -> Result<String> {
         let metadata = data_dir.join("metadata");
         let system = metadata.join("system.sql");
         if !system.exists() {
@@ -107,7 +121,7 @@ impl Local {
             .arg("--config-file")
             .arg(&self.config)
             .arg("--queries-file")
-            .arg(&script_file)
+            .arg(script_file)
             .stdin(Stdio::null());
         match mode {
             Mode::Strict => {
