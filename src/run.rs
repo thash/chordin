@@ -426,7 +426,8 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
                 .columns
                 .iter()
                 .filter(|c| {
-                    c.can_be_key() && queries.iter().any(|q| sql::mentions(&q.sql, &c.name))
+                    c.can_be_key(table.allows_nullable_key())
+                        && queries.iter().any(|q| sql::mentions(&q.sql, &c.name))
                 })
                 // Quoted where the name needs it: `a-b` unquoted would sort by a minus b.
                 .map(|c| sql::display_ident(&c.name))

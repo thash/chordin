@@ -161,10 +161,17 @@ pub fn find_keyword(sql: &str, keyword: &str) -> Option<usize> {
 }
 
 fn find_keyword_masked(sql: &str, mask: &[bool], keyword: &str) -> Option<usize> {
+    find_keywords_from(sql, mask, keyword, 0).first().copied()
+}
+
+/// Every position of `keyword` from byte `from` on, where it is plain SQL and outside every
+/// bracket that opens after `from`.
+fn find_keywords_from(sql: &str, mask: &[bool], keyword: &str, from: usize) -> Vec<usize> {
     let b = sql.as_bytes();
     let k = keyword.as_bytes();
     let mut depth = 0i32;
-    for i in 0..b.len() {
+    let mut found = Vec::new();
+    for i in from..b.len() {
         if !mask[i] {
             continue;
         }
@@ -180,10 +187,47 @@ fn find_keyword_masked(sql: &str, mask: &[bool], keyword: &str) -> Option<usize>
             && (i == 0 || !is_word_byte(b[i - 1]))
             && (i + k.len() == b.len() || !is_word_byte(b[i + k.len()]))
         {
-            return Some(i);
+            found.push(i);
         }
     }
-    None
+    found
+}
+
+/// Position of the clause `keyword` (`SETTINGS`, `TTL`) in the text `system.tables` has in
+/// `engine_full`, where a key column can have the same name: `ORDER BY settings SETTINGS
+/// index_granularity = 1024`, `ORDER BY ts TTL ttl + toIntervalDay(1)`. Such a word is a
+/// column when it comes right after `BY`, `KEY`, an operator or the clause keyword itself,
+/// and the clause otherwise. The last clause is returned.
+pub fn find_table_clause(engine_full: &str, keyword: &str) -> Option<usize> {
+    let mask = code_mask(engine_full);
+    let mut clause = None;
+    // Where the word found before this one ended, when that word was the clause keyword.
+    let mut after_clause = None;
+    for at in find_keywords_from(engine_full, &mask, keyword, 0) {
+        let before = engine_full[..at].trim_end();
+        let word_start = before
+            .bytes()
+            .rposition(|c| !is_word_byte(c))
+            .map_or(0, |i| i + 1);
+        let word = &before[word_start..];
+        let is_column = match before.bytes().last() {
+            None => false,
+            Some(c) if is_word_byte(c) => {
+                word.eq_ignore_ascii_case("BY")
+                    || word.eq_ignore_ascii_case("KEY")
+                    || after_clause == Some(before.len())
+            }
+            // An expression or a quoted name ends here: the clause follows it.
+            Some(b')' | b'`' | b'"' | b'\'') => false,
+            Some(_) => true,
+        };
+        after_clause = None;
+        if !is_column {
+            clause = Some(at);
+            after_clause = Some(at + keyword.len());
+        }
+    }
+    clause
 }
 
 fn matching_paren(b: &[u8], mask: &[bool], open: usize) -> Option<usize> {
@@ -265,7 +309,11 @@ pub struct EngineClause {
 pub fn find_engine(ddl: &str) -> Option<EngineClause> {
     let mask = code_mask(ddl);
     let b = ddl.as_bytes();
-    let start = find_keyword_masked(ddl, &mask, "ENGINE")?;
+    // A table or a database can be called `engine`: the clause comes after the name.
+    let from = table_name_span(ddl).map_or(0, |(_, _, end)| end);
+    let start = find_keywords_from(ddl, &mask, "ENGINE", from)
+        .first()
+        .copied()?;
     let mut i = skip_ws(b, start + "ENGINE".len());
     if i < b.len() && b[i] == b'=' {
         i = skip_ws(b, i + 1);
@@ -379,6 +427,11 @@ fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
 
 /// `(database, table)` of a CREATE TABLE statement, or None for any other statement.
 pub fn parse_table_name(stmt: &str) -> Option<(Option<String>, String)> {
+    table_name_span(stmt).map(|(database, table, _)| (database, table))
+}
+
+/// The name of the table a CREATE TABLE statement creates, and the byte where the name ends.
+fn table_name_span(stmt: &str) -> Option<(Option<String>, String, usize)> {
     let b = stmt.as_bytes();
     let mut i = leading_code_offset(stmt);
     let mut saw_create = false;
@@ -407,10 +460,10 @@ pub fn parse_table_name(stmt: &str) -> Option<(Option<String>, String)> {
     let (first, next) = read_ident(stmt, i)?;
     let dot = skip_ws(b, next);
     if dot < b.len() && b[dot] == b'.' {
-        let (second, _) = read_ident(stmt, skip_ws(b, dot + 1))?;
-        Some((Some(first), second))
+        let (second, end) = read_ident(stmt, skip_ws(b, dot + 1))?;
+        Some((Some(first), second, end))
     } else {
-        Some((None, first))
+        Some((None, first, next))
     }
 }
 
@@ -536,11 +589,28 @@ fn clause_end(sql: &str, mask: &[bool], start: usize) -> usize {
             && i > start
             && !is_word_byte(b[i - 1])
             && NEXT_CLAUSE.iter().any(|k| keyword_at(b, mask, i, k))
+            && !is_operand(sql, i)
         {
             return i;
         }
     }
     b.len()
+}
+
+/// Whether the word at `at` is a value in an expression and not the start of a clause: a
+/// column called `format` or `limit`, as in `WHERE format = 'json' AND size > limit`. Such a
+/// word has an operator on one side of it.
+fn is_operand(sql: &str, at: usize) -> bool {
+    let b = sql.as_bytes();
+    let mut end = at;
+    while end < b.len() && is_word_byte(b[end]) {
+        end += 1;
+    }
+    let after = sql[end..].trim_start().bytes().next();
+    let before = sql[..at].trim_end().bytes().last();
+    // `LIMIT -5` is a clause, so a sign after the word says nothing.
+    after.is_some_and(|c| b"=<>!,)".contains(&c))
+        || before.is_some_and(|c| b"=<>!+-*/%,".contains(&c))
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -652,6 +722,76 @@ mod tests {
     }
 
     #[test]
+    fn engine_of_a_table_called_engine() {
+        for ddl in [
+            "CREATE TABLE cars.engine (id UInt32, engine String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE engine.parts\n(\n    `id` UInt32\n)\nENGINE = MergeTree\nORDER BY id",
+            "CREATE TABLE IF NOT EXISTS engine (id UInt32) ENGINE MergeTree ORDER BY id",
+            "CREATE TABLE `engine`.`engine` (id UInt32) ENGINE = MergeTree ORDER BY (engine, id)",
+        ] {
+            let clause = find_engine(ddl).unwrap();
+            assert_eq!(clause.name, "MergeTree", "{}", ddl);
+            assert!(ddl[clause.start..].starts_with("ENGINE"), "{}", ddl);
+        }
+    }
+
+    #[test]
+    fn clauses_of_engine_full() {
+        let at = |text: &str, keyword: &str| {
+            find_table_clause(text, keyword).map(|at| text[at..].to_string())
+        };
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY (a, b) SETTINGS index_granularity = 1024",
+                "SETTINGS"
+            )
+            .as_deref(),
+            Some("SETTINGS index_granularity = 1024")
+        );
+        // A key column with the name of the clause.
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY settings SETTINGS index_granularity = 1024",
+                "SETTINGS"
+            )
+            .as_deref(),
+            Some("SETTINGS index_granularity = 1024")
+        );
+        assert_eq!(at("MergeTree ORDER BY settings", "SETTINGS"), None);
+        assert_eq!(
+            at("MergeTree PRIMARY KEY ttl ORDER BY (ttl, id)", "TTL"),
+            None
+        );
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY ttl SETTINGS index_granularity = 8192",
+                "TTL"
+            ),
+            None
+        );
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY ttl TTL ttl + toIntervalDay(30) SETTINGS a = 1",
+                "TTL"
+            )
+            .as_deref(),
+            Some("TTL ttl + toIntervalDay(30) SETTINGS a = 1")
+        );
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY (tenant, ts) TTL ts + toIntervalDay(30)",
+                "TTL"
+            )
+            .as_deref(),
+            Some("TTL ts + toIntervalDay(30)")
+        );
+        assert_eq!(
+            at("MergeTree ORDER BY `a b` TTL d + toIntervalDay(ttl)", "TTL").as_deref(),
+            Some("TTL d + toIntervalDay(ttl)")
+        );
+    }
+
+    #[test]
     fn table_names() {
         assert_eq!(
             parse_table_name("CREATE TABLE uk.uk_price_paid\n(price UInt32)"),
@@ -708,6 +848,18 @@ mod tests {
             Some("WHERE b IN (SELECT b FROM u ORDER BY b)")
         );
         assert_eq!(filter_clause("SELECT count() FROM t"), None);
+        // Columns with the name of a clause do not end the filter.
+        assert_eq!(
+            filter_clause(
+                "SELECT 1 FROM t WHERE format = 'json' AND size > limit ORDER BY id LIMIT 5"
+            )
+            .as_deref(),
+            Some("WHERE format = 'json' AND size > limit")
+        );
+        assert_eq!(
+            filter_clause("SELECT 1 FROM t WHERE a = 1 LIMIT -5").as_deref(),
+            Some("WHERE a = 1")
+        );
         // A statement that only filters inside its subqueries: the first of those filters.
         let nested = "SELECT avg(c) FROM (\n  SELECT count() AS c FROM t\n  WHERE a > 10 AND y = 2007\n  GROUP BY b\n) q JOIN (SELECT b FROM t WHERE y = 2007 GROUP BY b) qq USING b";
         assert_eq!(filter_clause(nested), None);

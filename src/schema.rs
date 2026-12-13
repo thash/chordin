@@ -27,8 +27,9 @@ impl Column {
         self.default_kind.is_empty() || self.default_kind == "DEFAULT"
     }
 
-    /// Whether the column can stand alone as a sorting key expression.
-    pub fn can_be_key(&self) -> bool {
+    /// Whether the column can stand alone as a sorting key expression. `nullable_key` says
+    /// that the table has `allow_nullable_key = 1`, which lets a Nullable column into a key.
+    pub fn can_be_key(&self, nullable_key: bool) -> bool {
         if self.default_kind == "ALIAS" || self.default_kind == "EPHEMERAL" {
             return false;
         }
@@ -36,8 +37,10 @@ impl Column {
             .type_name
             .strip_prefix("LowCardinality(")
             .unwrap_or(&self.type_name);
-        const NOT_SORTABLE: [&str; 11] = [
-            "Nullable(",
+        if inner.starts_with("Nullable(") {
+            return nullable_key;
+        }
+        const NOT_SORTABLE: [&str; 10] = [
             "Array(",
             "Map(",
             "Tuple(",
@@ -105,7 +108,9 @@ impl Table {
     ) -> Result<Table> {
         let text = std::fs::read_to_string(schema_file)
             .with_context(|| format!("could not read {}", schema_file.display()))?;
-        let mut found: Vec<(Option<String>, String, String)> = sql::split_statements(&text)
+        // Some editors put a byte order mark in front of the text.
+        let text = text.trim_start_matches('\u{feff}');
+        let mut found: Vec<(Option<String>, String, String)> = sql::split_statements(text)
             .into_iter()
             .filter_map(|stmt| sql::parse_table_name(&stmt).map(|(db, name)| (db, name, stmt)))
             .collect();
@@ -114,10 +119,18 @@ impl Table {
         }
         let (database, name, statement) = match wanted {
             Some(w) => {
+                // `events`, `db.events`, or either part in backticks, as `chordin pull` takes
+                // it. A name that does not read as one is compared as it is.
+                let (wanted_db, wanted_name) =
+                    sql::parse_table_ref(w).unwrap_or((None, w.to_string()));
                 let position = found
                     .iter()
                     .position(|(db, name, _)| {
-                        name == w || format!("{}.{}", db.as_deref().unwrap_or("default"), name) == w
+                        let db = db.as_deref().unwrap_or("default");
+                        (*name == wanted_name
+                            && wanted_db.as_deref().is_none_or(|wanted| wanted == db))
+                            || name == w
+                            || format!("{}.{}", db, name) == w
                     })
                     .ok_or_else(|| {
                         anyhow!("{} has no CREATE TABLE for {}", schema_file.display(), w)
@@ -176,7 +189,7 @@ impl Table {
         let engine_args = engine_clause.map(|c| c.args).unwrap_or_default();
 
         let mut settings = Vec::new();
-        if let Some(at) = sql::find_keyword(&row.engine_full, "SETTINGS") {
+        if let Some(at) = sql::find_table_clause(&row.engine_full, "SETTINGS") {
             for item in sql::split_top_level(&row.engine_full[at + "SETTINGS".len()..], b',') {
                 let setting = item.split('=').next().unwrap_or("").trim();
                 if CARRIED_SETTINGS.contains(&setting) {
@@ -199,7 +212,7 @@ impl Table {
                 row.sampling_key
             ));
         }
-        if sql::find_keyword(&row.engine_full, "TTL").is_some() {
+        if sql::find_table_clause(&row.engine_full, "TTL").is_some() {
             notes.push("TTL is not carried over to the trial tables".to_string());
         }
         if row.skip_indexes > 0 {
@@ -250,6 +263,11 @@ impl Table {
                 .then(|| value.trim().parse::<u64>().ok())
                 .flatten()
         })
+    }
+
+    /// Whether the table lets a Nullable column into its sorting key.
+    pub fn allows_nullable_key(&self) -> bool {
+        self.setting("allow_nullable_key") == Some(1)
     }
 
     /// Rows per granule in the table as it is defined.
@@ -366,13 +384,18 @@ mod tests {
 
     #[test]
     fn key_eligibility() {
-        assert!(column("a", "UInt32", "").can_be_key());
-        assert!(column("a", "LowCardinality(String)", "").can_be_key());
-        assert!(column("a", "UInt8", "MATERIALIZED").can_be_key());
-        assert!(!column("a", "Nullable(String)", "").can_be_key());
-        assert!(!column("a", "LowCardinality(Nullable(String))", "").can_be_key());
-        assert!(!column("a", "Array(String)", "").can_be_key());
-        assert!(!column("a", "UInt32", "ALIAS").can_be_key());
+        assert!(column("a", "UInt32", "").can_be_key(false));
+        assert!(column("a", "LowCardinality(String)", "").can_be_key(false));
+        assert!(column("a", "UInt8", "MATERIALIZED").can_be_key(false));
+        assert!(!column("a", "Nullable(String)", "").can_be_key(false));
+        assert!(!column("a", "LowCardinality(Nullable(String))", "").can_be_key(false));
+        assert!(!column("a", "Array(String)", "").can_be_key(false));
+        assert!(!column("a", "UInt32", "ALIAS").can_be_key(false));
+        // With allow_nullable_key = 1 on the table.
+        assert!(column("a", "Nullable(String)", "").can_be_key(true));
+        assert!(column("a", "LowCardinality(Nullable(String))", "").can_be_key(true));
+        assert!(!column("a", "Array(String)", "").can_be_key(true));
+        assert!(!column("a", "Nullable(String)", "ALIAS").can_be_key(true));
     }
 
     #[test]
