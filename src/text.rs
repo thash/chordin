@@ -319,13 +319,15 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
         ),
         _ => format!("{} rows", thousands(outcome.total_rows)),
     };
+    let counted =
+        |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
     out.push_str(&style.paint(
         Tone::Dim,
         &format!(
-            "{}  ·  {} queries  ·  {} orderings tried in {}",
+            "{}  ·  {}  ·  {} tried in {}",
             rows,
-            outcome.queries.len(),
-            outcome.trials.len(),
+            counted(outcome.queries.len(), "query", "queries"),
+            counted(outcome.trials.len(), "ordering", "orderings"),
             human_seconds(outcome.seconds)
         ),
     ));
@@ -354,13 +356,17 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     out.push('\n');
 
     if !improved {
-        prose(
-            out,
-            &format!(
+        // A table whose engine fixes the key columns can have a single ordering to try.
+        let text = match outcome.trials.len() - 1 {
+            0 => "No other ordering was tried.".to_string(),
+            1 => "The other ordering reads no less of the table than the one it has today."
+                .to_string(),
+            others => format!(
                 "None of the other {} orderings reads less of the table than the one it has today.",
-                outcome.trials.len() - 1
+                others
             ),
-        );
+        };
+        prose(out, &text);
         unaffected(out, a, improved);
         return;
     }
@@ -937,8 +943,24 @@ mod tests {
             "{}",
             text
         );
+        assert!(text.contains("1 query  ·  3 orderings tried"), "{}", text);
         assert!(!text.contains("best "), "{}", text);
         assert!(!text.contains("\nnext\n"), "{}", text);
+
+        // One other ordering, and none: the sentence counts them.
+        let mut two = outcome.clone();
+        two.trials.truncate(2);
+        let text = render(&two, 10, Style { color: false }).unwrap();
+        assert!(
+            text.contains("The other ordering reads no less of the table than the one"),
+            "{}",
+            text
+        );
+        let mut one = outcome.clone();
+        one.trials.truncate(1);
+        let text = render(&one, 10, Style { color: false }).unwrap();
+        assert!(text.contains("1 query  ·  1 ordering tried"), "{}", text);
+        assert!(text.contains("No other ordering was tried."), "{}", text);
     }
 
     #[test]
