@@ -121,6 +121,27 @@ pub struct Table {
     pub notes: Vec<String>,
 }
 
+/// The sorting key as the statement has it. For VersionedCollapsingMergeTree, ClickHouse
+/// puts the version column at the end of the sorting key by itself, and `system.tables`
+/// shows it there. It is not a column of the ORDER BY the table was written with, and a
+/// trial table gets it again from its engine.
+fn written_key(
+    engine: &str,
+    engine_args: &[String],
+    mut sorting_key: Vec<String>,
+    primary_key: &[String],
+) -> Vec<String> {
+    let version = engine_args.get(1);
+    if engine == "VersionedCollapsingMergeTree"
+        && sorting_key.last() == version
+        && sorting_key.len() == primary_key.len() + 1
+        && sorting_key.starts_with(primary_key)
+    {
+        sorting_key.pop();
+    }
+    sorting_key
+}
+
 const ON_CLUSTER: &str = "ON CLUSTER";
 const STORAGE: &str = "the storage policy";
 const TABLE_TTL: &str = "TTL";
@@ -301,8 +322,19 @@ impl Table {
             }
         }
 
-        let sorting_key = sql::parse_key_list(&row.sorting_key);
+        let sorting_key = written_key(
+            &row.engine,
+            &engine_args,
+            sql::parse_key_list(&row.sorting_key),
+            &sql::parse_key_list(&row.primary_key),
+        );
         let mut notes = Vec::new();
+        if sql::mentions(&row.engine_full.to_ascii_uppercase(), "DESC") {
+            notes.push(
+                "the ORDER BY of the table sorts a column in descending order (DESC); the trial tables sort every key column in ascending order, the one for today's ordering too, so a query that reads the rows in that order is measured on another table"
+                    .to_string(),
+            );
+        }
         if unescaped {
             notes.push(
                 "the schema file has its line breaks written out as \\n, as SHOW CREATE TABLE prints them without FORMAT TSVRaw; it was read with the line breaks put back"
@@ -506,6 +538,37 @@ mod tests {
 
     #[test]
     fn key_eligibility() {
+        let key = |columns: &[&str]| columns.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let args = key(&["sign", "ver"]);
+        // The version column ClickHouse added at the end is not part of the written key...
+        assert_eq!(
+            written_key(
+                "VersionedCollapsingMergeTree",
+                &args,
+                key(&["tenant", "ts", "ver"]),
+                &key(&["tenant", "ts"])
+            ),
+            ["tenant", "ts"]
+        );
+        // ...and one the statement has in its ORDER BY is.
+        assert_eq!(
+            written_key(
+                "VersionedCollapsingMergeTree",
+                &args,
+                key(&["tenant", "ver", "ts"]),
+                &key(&["tenant", "ver", "ts"])
+            ),
+            ["tenant", "ver", "ts"]
+        );
+        assert_eq!(
+            written_key(
+                "ReplacingMergeTree",
+                &key(&["x", "ver"]),
+                key(&["tenant", "ver"]),
+                &key(&["tenant"])
+            ),
+            ["tenant", "ver"]
+        );
         assert!(column("a", "UInt32", "").can_be_key(false));
         assert!(column("a", "LowCardinality(String)", "").can_be_key(false));
         assert!(column("a", "UInt8", "MATERIALIZED").can_be_key(false));
