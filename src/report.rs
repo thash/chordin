@@ -51,16 +51,31 @@ fn printed(share: f64) -> (f64, usize) {
     }
 }
 
-/// Trial indexes from best to worst. Orderings whose share prints the same are a tie: the
-/// shorter key goes first, then the smaller table on disk.
+/// The figure two orderings are compared by: the share as printed. An ordering that reads
+/// nothing prints 0% and one that reads next to nothing prints <0.01%, and those two are
+/// not the same figure.
+fn figure(share: f64) -> f64 {
+    let value = printed(share).0;
+    if value == 0.0 && share > 0.0 {
+        f64::MIN_POSITIVE
+    } else {
+        value
+    }
+}
+
+/// Trial indexes from best to worst. Orderings whose share prints the same are a tie. The
+/// ordering the table has today wins a tie, because a table is not worth building again
+/// for the same share. Among the others the shorter key goes first, then the smaller table
+/// on disk.
 pub fn ranking(outcome: &Outcome) -> Vec<usize> {
     let scores = scores(outcome);
     let mut order: Vec<usize> = (0..outcome.trials.len()).collect();
     order.sort_by(|&a, &b| {
         let (left, right) = (&outcome.trials[a], &outcome.trials[b]);
-        printed(scores[a])
-            .0
-            .total_cmp(&printed(scores[b]).0)
+        let other = |trial: &Trial| trial.key != outcome.current;
+        figure(scores[a])
+            .total_cmp(&figure(scores[b]))
+            .then(other(left).cmp(&other(right)))
             .then(left.key.len().cmp(&right.key.len()))
             .then(left.bytes_on_disk.cmp(&right.bytes_on_disk))
             .then(scores[a].total_cmp(&scores[b]))
@@ -75,7 +90,7 @@ fn adds_nothing(outcome: &Outcome, scores: &[f64], index: usize) -> bool {
     outcome.trials.iter().enumerate().any(|(other, trial)| {
         trial.key.len() < key.len()
             && key.starts_with(&trial.key)
-            && printed(scores[other]).0 <= printed(scores[index]).0
+            && figure(scores[other]) <= figure(scores[index])
     })
 }
 
@@ -766,7 +781,7 @@ pub(crate) mod tests {
     const ONE_QUERY: [&str; 1] = ["SELECT count() FROM d.t WHERE b = 1"];
 
     #[test]
-    fn ties_as_printed_go_to_the_shorter_key_then_the_smaller_table() {
+    fn ties_as_printed_go_to_today_then_the_shorter_key_then_the_smaller_table() {
         let outcome = outcome(
             &ONE_QUERY,
             &[
@@ -775,17 +790,18 @@ pub(crate) mod tests {
                 (&["b"], &[500], 5),
                 (&[], &[1000], 10),
                 (&["b", "a"], &[100], 10),
+                (&["c"], &[500], 7),
             ],
         );
-        // (b, a) reads least. (b), (a) and (a, b) all print 50%: (b) is smaller on disk than
-        // (a), and (a, b) is longer than both.
-        assert_eq!(ranking(&outcome), [4, 2, 0, 1, 3]);
+        // (b, a) reads least. (a), (b), (c) and (a, b) all print 50%: (a) is the ordering
+        // of today, (b) is smaller on disk than (c), and (a, b) is longer than the three.
+        assert_eq!(ranking(&outcome), [4, 0, 2, 5, 1, 3]);
 
         let a = analyze(&outcome).unwrap();
         assert_eq!((a.best, a.current, a.no_key), (4, 0, Some(3)));
         // (a, b) reads no less than (a), which it extends.
-        assert_eq!(a.listed, [true, false, true, true, true]);
-        assert_eq!((a.rank(4), a.rank(0), a.rank(1)), (Some(1), Some(3), None));
+        assert_eq!(a.listed, [true, false, true, true, true, true]);
+        assert_eq!((a.rank(4), a.rank(0), a.rank(1)), (Some(1), Some(2), None));
         assert_eq!(a.queries[0].filter, "WHERE b = 1");
         assert_eq!(
             (a.queries[0].current_rows, a.queries[0].best_rows),
@@ -902,6 +918,30 @@ pub(crate) mod tests {
             ["The copy is a table to time queries on: it leaves out the TTL, the settings ttl_only_drop_parts and storage_policy and the replication (ReplicatedMergeTree) of the table."]
         );
         assert_eq!(and_list(&["a", "b", "c"]), "a, b and c");
+    }
+
+    #[test]
+    fn today_is_the_best_when_nothing_prints_a_lower_share() {
+        // No ordering makes the query read less, and the table without a key is the
+        // shortest of them: the table stays as it is.
+        let outcome = outcome(
+            &ONE_QUERY,
+            &[
+                (&["a"], &[1000], 10),
+                (&[], &[1000], 8),
+                (&["b"], &[999], 9),
+                (&["a", "b"], &[1000], 10),
+            ],
+        );
+        assert_eq!(ranking(&outcome), [0, 1, 2, 3]);
+        let a = analyze(&outcome).unwrap();
+        assert_eq!((a.best, a.current), (0, 0));
+
+        // Reading nothing prints 0%, reading one row of a million prints <0.01%: no tie.
+        let mut large = self::outcome(&ONE_QUERY, &[(&["a"], &[1], 10), (&["b"], &[0], 10)]);
+        large.total_rows = 1_000_000;
+        assert_eq!((pct(1e-6).as_str(), pct(0.0).as_str()), ("<0.01%", "0%"));
+        assert_eq!(ranking(&large), [1, 0]);
     }
 
     #[test]

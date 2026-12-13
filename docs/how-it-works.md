@@ -104,10 +104,11 @@ An ordering's score is the rows the queries read under it, divided by the rows i
 table and averaged over the queries. The report prints it as a percentage. `-- weight: N`
 before a query makes it count N times in that average.
 
-Orderings whose percentage prints the same are a tie. The shorter key wins a tie, then the
-smaller table on disk. An ordering that reads no less than a shorter ordering it extends,
-such as `(date, town, county)` next to `(date, town)`, gets no rank, and the report leaves
-it out. The record still has it.
+Orderings whose percentage prints the same are a tie. The ordering the table has today
+wins a tie, because a table is not worth building again for the same percentage. Among the
+others the shorter key wins, then the smaller table on disk. An ordering that reads no less
+than a shorter ordering it extends, such as `(date, town, county)` next to `(date, town)`,
+gets no rank, and the report leaves it out. The record still has it.
 
 Some queries read about the same number of rows under every ordering: a query without a
 filter, or one that ClickHouse answers from the row counts and sums it keeps for each part.

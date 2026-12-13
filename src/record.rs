@@ -22,7 +22,7 @@ const FORMAT: &str = "chordin-record/1";
 const HOW_TO_READ: [&str; 11] = [
     "summary holds the conclusions; everything in it is derived from trials and can be recomputed",
     "read_share: share of the table's rows the queries read under an ordering, averaged over the queries by weight (0.27 = 27%); lower is better and the ranking sorts by it",
-    "trials: one line per ordering, best first; orderings whose read_share prints the same are a tie, which goes to the shorter key, then to the smaller table on disk",
+    "trials: one line per ordering, best first; orderings whose read_share prints the same are a tie, which goes to the ordering the table has today, then to the shorter key, then to the smaller table on disk",
     "trials[].read_rows, read_bytes, marks, duration_ms, errors: one entry per query, in the order of queries",
     "trials[].read_from_projections, when present: per query, the projections ClickHouse read it from under that ordering, by name; an empty list is a query read from the table itself; the trial tables have the projections of the table, which are in table.projections, and a name that is not among them, such as _statistics_projection, is what ClickHouse keeps about the parts of any table; summary.queries[].best_reads_projections is the same for the best ordering",
     "trials[].rank is the number the report for people prints; it is null for an ordering that reads no less than a shorter ordering it extends, which that report leaves out",
