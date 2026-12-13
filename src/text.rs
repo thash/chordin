@@ -311,16 +311,22 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
         table_name(&outcome.table),
         outcome.table.engine,
     ));
-    let rows = match outcome.run.table_rows {
-        Some(table_rows) if table_rows > outcome.total_rows => format!(
-            "{} rows, a sample of {}",
-            thousands(outcome.total_rows),
-            thousands(table_rows)
-        ),
-        _ => format!("{} rows", thousands(outcome.total_rows)),
-    };
     let counted =
         |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
+    let row_word = if outcome.total_rows == 1 {
+        "row"
+    } else {
+        "rows"
+    };
+    let rows = match outcome.run.table_rows {
+        Some(table_rows) if table_rows > outcome.total_rows => format!(
+            "{} {}, a sample of {}",
+            thousands(outcome.total_rows),
+            row_word,
+            thousands(table_rows)
+        ),
+        _ => format!("{} {}", thousands(outcome.total_rows), row_word),
+    };
     out.push_str(&style.paint(
         Tone::Dim,
         &format!(
@@ -385,14 +391,23 @@ fn headline(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
             } else {
                 "with another key"
             };
-            prose(
-                out,
-                &format!(
+            // A difference below the threshold can still show in the percentages, 93%
+            // against 96%: then the sentence has both.
+            let text = if pct(best_share) == pct(today_share) {
+                format!(
                     "The queries read as much of the table as today, {} on average, {}.",
                     pct(best_share),
                     gain
-                ),
-            );
+                )
+            } else {
+                format!(
+                    "The queries read about as much of the table as today, {} on average instead of {}, {}.",
+                    pct(best_share),
+                    pct(today_share),
+                    gain
+                )
+            };
+            prose(out, &text);
         }
     }
 
@@ -1007,6 +1022,28 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
+    }
+
+    #[test]
+    fn a_small_gain_is_shown_with_both_figures() {
+        // (b) reads 93% against the 96% of today: less than the 1.05× that counts as less.
+        let outcome = crate::report::tests::outcome(
+            &["SELECT count() FROM d.t WHERE b = 1"],
+            &[
+                (&["a"], &[960], 10),
+                (&[], &[1000], 10),
+                (&["b"], &[930], 9),
+            ],
+        );
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(
+            text.contains(
+                "The queries read about as much of the table as today, 93% on average instead of 96%, in a\n  smaller table."
+            ),
+            "{}",
+            text
+        );
+        assert!(text.contains("1,000 rows  ·  1 query"), "{}", text);
     }
 
     #[test]
