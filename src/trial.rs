@@ -8,17 +8,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::local::{Local, Mode};
-use crate::report::projection_sql;
+use crate::report::{projection_names, projection_sql};
 use crate::schema::{render_key, scaled_granularity, Table};
-use crate::sql::{quote_ident, quote_str};
+use crate::sql::{self, quote_ident, quote_str};
 use crate::workload::{first_line, Query};
 
 /// How a trial is measured, in words, for the record.
-pub const METHOD: [&str; 6] = [
+pub const METHOD: [&str; 7] = [
     "every ordering gets its own table: a single-threaded INSERT that keeps the row order of the data file and sorts as many rows in one block as memory allows, then OPTIMIZE TABLE ... FINAL when that left several parts in a partition or the engine merges rows by their key; the same inputs build the same table byte for byte",
     "the queries run unmodified with max_threads = 1 and use_query_condition_cache = 0, which makes the rows read the same on every run",
     "clickhouse-local runs in the time zone UTC, whatever the zone of the machine: a time written without a zone, in a query or in the data file, is read as UTC",
     "read_rows, read_bytes and marks (ProfileEvents['SelectedMarks']) come from system.query_log",
+    "when the data file is a sample, EXPLAIN ESTIMATE says for each query with a LIMIT of its own and no JOIN how many rows its index selects; a query that read clearly fewer stopped at its LIMIT, and a note names it",
     "a query that fails under an ordering is charged the whole table for that ordering",
     "projection_trial, when present: the table under the best ordering built once more, the same way, with the projections of summary.projection_candidates defined before the INSERT; what the queries read with a projection is measured on it",
 ];
@@ -29,6 +30,11 @@ pub struct QueryMetric {
     pub read_bytes: u64,
     /// Granules selected by the primary index.
     pub marks: u64,
+    /// Rows in those granules, as `EXPLAIN ESTIMATE` counts them. Asked for when the data
+    /// file is a sample and the query can stop at a LIMIT (`stops_at_a_limit`). Not in the
+    /// record.
+    #[serde(skip)]
+    pub selected_rows: Option<u64>,
     /// Fastest of the runs. Noisy on a laptop; the ranking does not use it.
     pub duration_ms: u64,
     pub error: Option<String>,
@@ -114,13 +120,31 @@ fn label_set(statement: &str) -> Option<Option<usize>> {
     Some(value.strip_prefix("chordin:")?.parse().ok())
 }
 
+/// Whether reading fewer rows than the index selected can be put down to a LIMIT. The
+/// query has one of its own (`LIMIT`, or `SELECT TOP n`): under a LIMIT inside a subquery
+/// the rows the outer query reads hide what the subquery saved. And it has no JOIN: a join
+/// can filter one side by the keys of the other while it runs, which the estimate does not
+/// know of, and what that saves it saves on the whole table too.
+fn stops_at_a_limit(sql: &str) -> bool {
+    (sql::has_word_outside_brackets(sql, "LIMIT") || sql::has_word_outside_brackets(sql, "TOP"))
+        && !sql::mentions(&sql.to_ascii_uppercase(), "JOIN")
+}
+
 /// Says which columns of the table the data file does not have. The INSERT fills such a
 /// column with its default in every row, and a filter on it then reads nothing or everything.
 fn column_notes(table: &Table, in_file: &[String]) -> Vec<String> {
+    // A DEFAULT computed from other columns (`day Date DEFAULT toDate(ts)`) gets its
+    // values from them in the INSERT, as it does on the server.
+    let computed = |c: &crate::schema::Column| {
+        table
+            .columns
+            .iter()
+            .any(|other| other.name != c.name && sql::mentions(&c.default_expression, &other.name))
+    };
     let missing: Vec<&str> = table
         .columns
         .iter()
-        .filter(|c| c.is_stored_input() && !in_file.contains(&c.name))
+        .filter(|c| c.is_stored_input() && !in_file.contains(&c.name) && !computed(c))
         .map(|c| c.name.as_str())
         .collect();
     if missing.is_empty() {
@@ -303,9 +327,11 @@ impl<'a> Bench<'a> {
     fn measure(&self, dir: &Path, key: &[String], projections: &[Vec<String>]) -> Result<Trial> {
         let target = self.table.qualified();
         // Defined on the empty table, so that the INSERT writes them with the rows.
+        let keys: Vec<&[String]> = projections.iter().map(Vec::as_slice).collect();
         let add_projections: String = projections
             .iter()
-            .map(|order| format!("{}\n", projection_sql(&target, order)[0]))
+            .zip(projection_names(&keys))
+            .map(|(order, name)| format!("{}\n", projection_sql(&target, &name, order)[0]))
             .collect();
         let columns = self
             .insert_columns
@@ -364,6 +390,37 @@ impl<'a> Bench<'a> {
             self.local
                 .run(dir, &merge, Mode::Strict)
                 .with_context(could_not_build)?;
+        }
+
+        // On a sample, a query with a LIMIT is asked how many rows its index selects: a
+        // query that then reads clearly fewer stopped at its LIMIT, and its share of the
+        // sample says little about its share of the table. EXPLAIN ESTIMATE reads the index,
+        // and the rows of a subquery only when the index needs its result. A statement that
+        // does not run this way (a query with FORMAT at its end) prints nothing, and nothing
+        // is said about that query.
+        let mut selected: Vec<Option<u64>> = vec![None; self.queries.len()];
+        let with_limit: Vec<usize> = (0..self.queries.len())
+            .filter(|i| stops_at_a_limit(&self.queries[*i].sql))
+            .collect();
+        if self.granule_rows.is_some() && !with_limit.is_empty() {
+            let mut estimates = format!("USE {};\n", quote_ident(&self.table.database));
+            for i in with_limit {
+                estimates.push_str(&format!(
+                    "SELECT {}, sum(rows) FROM (EXPLAIN ESTIMATE {}\n) FORMAT TSV;\n",
+                    i, self.queries[i].sql
+                ));
+            }
+            let out = self.local.run(dir, &estimates, Mode::Collect)?;
+            for line in out.lines() {
+                let Some((index, rows)) = line.split_once('\t') else {
+                    continue;
+                };
+                if let (Ok(index), Ok(rows)) = (index.parse::<usize>(), rows.trim().parse()) {
+                    if let Some(slot) = selected.get_mut(index) {
+                        *slot = Some(rows);
+                    }
+                }
+            }
         }
 
         // A `SET log_comment` goes in front of each query, and the query log is read back in
@@ -429,6 +486,7 @@ impl<'a> Bench<'a> {
                 read_rows: 0,
                 read_bytes: 0,
                 marks: 0,
+                selected_rows: selected[index],
                 duration_ms: u64::MAX,
                 error: None,
             });
@@ -454,6 +512,7 @@ impl<'a> Bench<'a> {
                     read_rows: 0,
                     read_bytes: 0,
                     marks: 0,
+                    selected_rows: None,
                     duration_ms: 0,
                     error: Some(
                         "did not run: clickhouse-local rejected the statement before execution"
@@ -477,6 +536,30 @@ impl<'a> Bench<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_the_estimate_of_a_query_that_can_stop_at_its_limit() {
+        assert!(stops_at_a_limit("SELECT * FROM t WHERE a = 1 LIMIT 5"));
+        assert!(stops_at_a_limit(
+            "WITH 1 AS one SELECT a FROM t ORDER BY b DESC\nlimit 10"
+        ));
+        assert!(stops_at_a_limit("SELECT TOP 5 a FROM t ORDER BY b"));
+        assert!(stops_at_a_limit(
+            "SELECT a FROM (SELECT a FROM t WHERE b = 1) LIMIT 3"
+        ));
+        assert!(!stops_at_a_limit("SELECT count() FROM t WHERE a = 1"));
+        // The LIMIT of a subquery, under an outer query that reads the table.
+        assert!(!stops_at_a_limit(
+            "SELECT count() FROM t WHERE a IN (SELECT a FROM t LIMIT 5)"
+        ));
+        // A join filters one side by the other while it runs.
+        assert!(!stops_at_a_limit(
+            "SELECT x.a, count() FROM t x JOIN (SELECT a FROM t WHERE b < 3) y ON x.a = y.a GROUP BY x.a LIMIT 10"
+        ));
+        assert!(!stops_at_a_limit(
+            "SELECT 'LIMIT 5' AS words, `limit` FROM t -- LIMIT 5"
+        ));
+    }
 
     #[test]
     fn names_the_columns_the_data_file_lacks() {
@@ -505,6 +588,22 @@ mod tests {
         };
         let file = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert!(column_notes(&table, &file(&["id", "tenant"])).is_empty());
+        // A DEFAULT computed from a column the file has is filled in by the INSERT.
+        let mut computed = table.clone();
+        computed.columns.push(crate::schema::Column {
+            default_expression: "id % 10".to_string(),
+            ..column("bucket", "DEFAULT")
+        });
+        computed.columns.push(crate::schema::Column {
+            default_expression: "7".to_string(),
+            ..column("seven", "DEFAULT")
+        });
+        let notes = column_notes(&computed, &file(&["id", "tenant"]));
+        assert!(
+            notes[0].starts_with("the data file has no column seven:"),
+            "{:?}",
+            notes
+        );
         // A column the file has and the table does not is no trouble on its own.
         assert!(column_notes(&table, &file(&["id", "tenant", "extra"])).is_empty());
         assert_eq!(

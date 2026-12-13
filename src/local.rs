@@ -31,6 +31,8 @@ pub enum Mode {
     /// Keep going after a failing statement and discard everything the script prints.
     /// Used for the workload: a failed query is found in the query log afterwards.
     Lenient,
+    /// Keep going after a failing statement and return what the others printed.
+    Collect,
 }
 
 pub struct Local {
@@ -139,6 +141,11 @@ impl Local {
                     .stderr(Stdio::null());
                 cmd.status().context("could not start clickhouse-local")?;
                 Ok(String::new())
+            }
+            Mode::Collect => {
+                cmd.arg("--ignore-error").stderr(Stdio::null());
+                let out = cmd.output().context("could not start clickhouse-local")?;
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
             }
         }
     }

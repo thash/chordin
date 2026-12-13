@@ -4,8 +4,8 @@
 use anyhow::Result;
 
 use crate::report::{
-    analyze, copy_caveats, copy_name, copy_sql, factor, human_bytes, human_seconds, label_ranges,
-    pct, projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
+    analyze, copy_caveats, copy_name, copy_sql, factor, hint_names, human_bytes, human_seconds,
+    label_ranges, pct, projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
 };
 use crate::run::Outcome;
 use crate::schema::render_key;
@@ -776,7 +776,7 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     // On an engine that merges rows by their key a projection needs more thought than two
     // statements, so for those the finding is stated and the statements are left out.
     let statements = !outcome.table.fixed_key_set();
-    for hint in &a.hints {
+    for (hint, name) in a.hints.iter().zip(hint_names(&a.hints)) {
         let finding = format!(
             "{} reads {} of the table under {}, and {} of a table sorted by {}.",
             hint.query,
@@ -793,7 +793,11 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
                     finding
                 ),
             );
-            sql_block(out, &projection_sql(&target, &hint.better_order_by), style);
+            sql_block(
+                out,
+                &projection_sql(&target, &name, &hint.better_order_by),
+                style,
+            );
         } else {
             prose(out, &finding);
         }

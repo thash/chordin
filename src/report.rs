@@ -521,8 +521,13 @@ pub fn copy_caveats(table: &Table, key: &[String]) -> Vec<String> {
     let sample_by = compact(&clauses.sample_by);
     if !sample_by.is_empty() && !key.iter().any(|k| compact(k) == sample_by) {
         caveats.push(format!(
-            "The table has SAMPLE BY {}, which the copy takes over, and ClickHouse wants that expression in the key: add it at the end of the ORDER BY, or the CREATE TABLE fails.",
-            clauses.sample_by.trim()
+            "The table has SAMPLE BY {}, which the copy takes over, and ClickHouse wants that expression in the key: add it at the end of the {}, or the CREATE TABLE fails.",
+            clauses.sample_by.trim(),
+            if clauses.primary_key {
+                "PRIMARY KEY and of the ORDER BY"
+            } else {
+                "ORDER BY"
+            }
         ));
     }
     let mut lacks: Vec<String> = Vec::new();
@@ -585,18 +590,58 @@ pub fn projection_name(key: &[String]) -> String {
         }
     }
     if lossy {
-        // FNV-1a: the same text gives the same digits in every build.
-        let hash = key.join(", ").bytes().fold(0x811c_9dc5_u32, |h, b| {
-            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-        });
-        words.push(format!("{:04x}", hash & 0xffff));
+        words.push(key_digits(key));
     }
     format!("by_{}", words.join("_"))
 }
 
-/// Statements that add a projection sorted by `key` to the table named `target`.
-pub fn projection_sql(target: &str, key: &[String]) -> Vec<String> {
-    let name = projection_name(key);
+/// Four hex digits made from the text of a key (FNV-1a): the same text gives the same
+/// digits in every build.
+fn key_digits(key: &[String]) -> String {
+    let hash = key.join(", ").bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{:04x}", hash & 0xffff)
+}
+
+/// One name for each of `keys`, for projections of one table: `projection_name`, and for
+/// a key whose name another key before it already has, that name with the digits of the
+/// key at its end. `(a, b)` and `(a_b)` are both `by_a_b` on their own, as are the
+/// columns `A` and `a`. The same key gets the same name wherever it stands in the list.
+pub fn projection_names(keys: &[&[String]]) -> Vec<String> {
+    let mut given: Vec<(&[String], String)> = Vec::new();
+    for key in keys {
+        if given.iter().any(|(named, _)| named == key) {
+            continue;
+        }
+        let in_use = |name: &str| given.iter().any(|(_, n)| n.eq_ignore_ascii_case(name));
+        let plain = projection_name(key);
+        let mut name = plain.clone();
+        if in_use(&name) {
+            name = format!("{}_{}", plain, key_digits(key));
+        }
+        let mut number = 2;
+        while in_use(&name) {
+            name = format!("{}_{}", plain, number);
+            number += 1;
+        }
+        given.push((key, name));
+    }
+    keys.iter()
+        .filter_map(|key| given.iter().find(|(named, _)| named == key))
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// The names of the projections the hints propose, one per hint.
+pub fn hint_names(hints: &[Hint]) -> Vec<String> {
+    let keys: Vec<&[String]> = hints.iter().map(|h| h.better_order_by.as_slice()).collect();
+    projection_names(&keys)
+}
+
+/// Statements that add a projection called `name`, sorted by `key`, to the table named
+/// `target`.
+pub fn projection_sql(target: &str, name: &str, key: &[String]) -> Vec<String> {
     vec![
         format!(
             "ALTER TABLE {} ADD PROJECTION {} (SELECT * ORDER BY {});",
@@ -686,6 +731,7 @@ pub(crate) mod tests {
                             read_rows: *rows,
                             read_bytes: rows * 8,
                             marks: rows / 100,
+                            selected_rows: None,
                             duration_ms: 1,
                             error: None,
                         })
@@ -760,6 +806,27 @@ pub(crate) mod tests {
         assert_ne!(city, shop);
         assert_eq!(city, name(&["`都市`"]));
         assert!(city.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+
+        // Keys that come to the same name on their own get different ones in one table.
+        let keys = |list: &[&[&str]]| -> Vec<Vec<String>> {
+            list.iter()
+                .map(|key| key.iter().map(|k| k.to_string()).collect())
+                .collect()
+        };
+        let names = |list: &[&[&str]]| {
+            let owned = keys(list);
+            projection_names(&owned.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        };
+        let got = names(&[&["a", "b"], &["a_b"], &["a", "b"], &["A_B"], &["c"]]);
+        assert_eq!(got[0], "by_a_b");
+        assert!(got[1].starts_with("by_a_b_") && got[1].len() == "by_a_b_".len() + 4);
+        assert_eq!(got[2], got[0]);
+        assert!(
+            got[3].starts_with("by_a_b_") && got[3] != got[1],
+            "{:?}",
+            got
+        );
+        assert_eq!(got[4], "by_c");
     }
 
     #[test]
@@ -922,7 +989,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            projection_sql(&copy_name(&table), &key),
+            projection_sql(&copy_name(&table), &projection_name(&key), &key),
             [
                 "ALTER TABLE d.t_chordin ADD PROJECTION by_b_toyyyymm_day (SELECT * ORDER BY b, toYYYYMM(day));",
                 "ALTER TABLE d.t_chordin MATERIALIZE PROJECTION by_b_toyyyymm_day;"

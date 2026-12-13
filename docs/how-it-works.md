@@ -145,9 +145,11 @@ Smaller granules do not correct a query that stops at its `LIMIT`. Such a query 
 it has its rows, which is about as many rows in the sample as in the table, and that is a
 larger share of the sample. On a table of 2,000,000 rows, `WHERE user_id = 77 LIMIT 5` read
 2.5% of the table and 37% of a sample of one row in ten. A query that filters and has no
-`LIMIT` read the same share of both. When the data file is a sample, a note names the
-queries that stopped before they had read the rows the index selected for them. Their share
-of the table is lower than the report shows, by up to the sampling ratio.
+`LIMIT` read the same share of both. When the data file is a sample, chordin asks
+`EXPLAIN ESTIMATE` how many rows the index selects for each query that has a `LIMIT` of its
+own, outside any subquery, and no `JOIN`, and a note names the queries that read clearly
+fewer: they stopped before the end. Their share of the table is lower than the report shows,
+by up to the sampling ratio.
 
 ## Sizes on disk
 

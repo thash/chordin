@@ -255,10 +255,13 @@ impl Runner<'_> {
 }
 
 /// Whether the query read clearly fewer rows than the granules its index selected hold:
-/// it stopped before the end, as a query does once its LIMIT is full.
-fn stopped_early(metric: &QueryMetric, granule_rows: u64, total_rows: u64) -> bool {
-    let selected = metric.marks.saturating_mul(granule_rows).min(total_rows);
-    metric.error.is_none() && (metric.read_rows as f64) < 0.9 * selected as f64
+/// it stopped before the end, as a query does once its LIMIT is full. Nothing is said
+/// about a query whose selected rows are not known.
+fn stopped_early(metric: &QueryMetric) -> bool {
+    metric.error.is_none()
+        && metric
+            .selected_rows
+            .is_some_and(|selected| (metric.read_rows as f64) < 0.9 * selected as f64)
 }
 
 /// How many times the rows of the data file the table has, as a whole number or with one
@@ -321,7 +324,17 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
     let table = Table::load(&local, work, &opts.schema, opts.table.as_deref())?;
     let (queries, mut notes) = workload::load(&opts.queries)?;
     if queries.is_empty() {
-        bail!("no SELECT statement in {}", opts.queries.display());
+        // Statements that were there and were left out say why nothing remains.
+        let left_out = match notes.as_slice() {
+            [] => String::new(),
+            [only] => format!(": {}", only),
+            [first, rest @ ..] => format!(": {} (and {} more)", first, rest.len()),
+        };
+        bail!(
+            "no SELECT statement to measure in {}{}",
+            opts.queries.display(),
+            left_out
+        );
     }
     notes.extend(table.notes.iter().cloned());
     let current = table.sorting_key.clone();
@@ -445,19 +458,34 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             let mentioned = |name: &str| queries.iter().any(|q| sql::mentions(&q.sql, name));
             // An ALIAS column cannot be in a key. A filter on it is a filter on the columns
             // it is computed from, so those are candidates when a query names the alias.
-            let behind_an_alias = |name: &str| {
-                table.columns.iter().any(|alias| {
-                    alias.default_kind == "ALIAS"
-                        && mentioned(&alias.name)
-                        && sql::mentions(&alias.default_expression, name)
-                })
-            };
+            // An alias can be computed from another alias; the names found so far are
+            // followed until no new one turns up.
+            let mut named: Vec<&str> = table
+                .columns
+                .iter()
+                .filter(|c| mentioned(&c.name))
+                .map(|c| c.name.as_str())
+                .collect();
+            let mut next = 0;
+            while next < named.len() {
+                let column = table.columns.iter().find(|c| c.name == named[next]);
+                next += 1;
+                let Some(alias) = column.filter(|c| c.default_kind == "ALIAS") else {
+                    continue;
+                };
+                for other in &table.columns {
+                    if !named.contains(&other.name.as_str())
+                        && sql::mentions(&alias.default_expression, &other.name)
+                    {
+                        named.push(&other.name);
+                    }
+                }
+            }
             let mut atoms: Vec<String> = table
                 .columns
                 .iter()
                 .filter(|c| {
-                    c.can_be_key(table.allows_nullable_key())
-                        && (mentioned(&c.name) || behind_an_alias(&c.name))
+                    c.can_be_key(table.allows_nullable_key()) && named.contains(&c.name.as_str())
                 })
                 // Quoted where the name needs it: `a-b` unquoted would sort by a minus b.
                 .map(|c| sql::display_ident(&c.name))
@@ -710,23 +738,25 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
         let stops_early: Vec<&str> = queries
             .iter()
             .enumerate()
-            .filter(|(i, q)| {
-                sql::mentions(&q.sql.to_ascii_uppercase(), "LIMIT")
-                    && shown
-                        .iter()
-                        .flatten()
-                        .any(|&t| stopped_early(&trials[t].queries[*i], granule_rows, total_rows))
+            // The selected rows are known only for a query that can stop at a LIMIT.
+            .filter(|(i, _)| {
+                shown
+                    .iter()
+                    .flatten()
+                    .any(|&t| stopped_early(&trials[t].queries[*i]))
             })
             .map(|(_, q)| q.label.as_str())
             .collect();
-        if !stops_early.is_empty() {
+        let factor = factor_of(table_rows, total_rows);
+        // A data file with nearly all the rows of the table: nothing to warn about.
+        if !stops_early.is_empty() && factor != "1.0" {
             let one = stops_early.len() == 1;
             notes.push(format!(
                 "{} {} at {} LIMIT before reading all the rows the index selected. Such a query reads about as many rows from the data file as it would from the table, so its share of the table is lower than the one shown, by up to {}× (the table has that many times the rows of the data file)",
                 report::and_list(&stops_early),
                 if one { "stops" } else { "stop" },
                 if one { "its" } else { "their" },
-                factor_of(table_rows, total_rows),
+                factor,
             ));
         }
     }
@@ -859,23 +889,24 @@ mod tests {
 
     #[test]
     fn tells_a_query_that_stopped_at_its_limit() {
-        let metric = |read_rows: u64, marks: u64| QueryMetric {
+        let metric = |read_rows: u64, selected_rows: Option<u64>| QueryMetric {
             read_rows,
             read_bytes: 0,
-            marks,
+            marks: 0,
+            selected_rows,
             duration_ms: 0,
             error: None,
         };
-        // 244 granules of 823 rows selected, 200,855 rows in the data file.
-        assert!(stopped_early(&metric(29_628, 244), 823, 200_855));
-        assert!(!stopped_early(&metric(200_855, 244), 823, 200_855));
-        // The last granule is not full: 2 granules hold 1,647 rows here, not 1,646.
-        assert!(!stopped_early(&metric(1_647, 2), 823, 200_855));
+        // The index selected the whole data file, and the query stopped after 36 granules.
+        assert!(stopped_early(&metric(29_628, Some(200_855))));
+        assert!(!stopped_early(&metric(200_855, Some(200_855))));
         // A query that reads the table twice read more than was selected.
-        assert!(!stopped_early(&metric(4_938, 3), 823, 200_855));
-        let mut failed = metric(0, 244);
+        assert!(!stopped_early(&metric(4_938, Some(2_469))));
+        // No LIMIT, or a statement EXPLAIN ESTIMATE did not take.
+        assert!(!stopped_early(&metric(29_628, None)));
+        let mut failed = metric(0, Some(200_855));
         failed.error = Some("failed".to_string());
-        assert!(!stopped_early(&failed, 823, 200_855));
+        assert!(!stopped_early(&failed));
 
         assert_eq!(factor_of(2_000_000, 200_855), "10");
         assert_eq!(factor_of(12_525_825, 3_129_975), "4.0");

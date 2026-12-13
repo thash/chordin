@@ -9,7 +9,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::report::{analyze, copy_name, copy_sql, projection_sql, score, table_name, times_less};
+use crate::report::{
+    analyze, copy_name, copy_sql, hint_names, projection_sql, score, table_name, times_less,
+};
 use crate::run::{Outcome, ProjectionCheck, RunInfo};
 use crate::schema::Table;
 use crate::trial::{QueryMetric, Trial, METHOD};
@@ -227,7 +229,8 @@ pub fn write(outcome: &Outcome) -> Result<String> {
         projection_candidates: a
             .hints
             .iter()
-            .map(|h| ProjectionCandidate {
+            .zip(hint_names(&a.hints))
+            .map(|(h, name)| ProjectionCandidate {
                 query: h.query.clone(),
                 read_share_under_best: share(h.read_share_under_best),
                 better_order_by: h.better_order_by.clone(),
@@ -235,7 +238,7 @@ pub fn write(outcome: &Outcome) -> Result<String> {
                 bytes_on_disk_sorted_that_way: h.better_bytes_on_disk,
                 read_share_with_projection: h.read_share_with_projection.map(share),
                 sql: if with_sql {
-                    projection_sql(&target, &h.better_order_by)
+                    projection_sql(&target, &name, &h.better_order_by)
                 } else {
                     Vec::new()
                 },
@@ -359,6 +362,7 @@ pub fn read(text: &str) -> Result<Outcome> {
                 read_rows: line.read_rows[i],
                 read_bytes: line.read_bytes[i],
                 marks: line.marks[i],
+                selected_rows: None,
                 duration_ms: line.duration_ms[i],
                 error: line.errors.get(i).cloned().flatten(),
             })
