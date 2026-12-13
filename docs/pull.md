@@ -212,12 +212,12 @@ the real one:
 | Query | Server, `read_rows` | Share of 30,033,202 rows | `today` in `chordin try` |
 |---|---|---|---|
 | `WHERE postcode1 = 'RG1'` | 73,731 | 0.25% | 0.22% |
-| `WHERE town = 'BATH'` | 73,728 | 0.25% | 100% |
+| `WHERE town = 'BATH'` | 73,728 | 0.25% | 0.25% |
 | `WHERE district = 'GREENWICH' AND date >= …` | 30,033,199 | 100% | 100% |
 
-The second row differs because the table has a projection sorted by `town`, and chordin
-builds its trial tables without the projections of the table. `chordin try` says so in
-its notes.
+The server reads the second query from a projection of the table that is sorted by `town`.
+The trial tables have the projections of the table, so `chordin try` reads it from that
+projection as well, and names the projection in the query's row.
 
 ## Options
 

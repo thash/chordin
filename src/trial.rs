@@ -10,16 +10,17 @@ use serde::{Deserialize, Serialize};
 use crate::local::{Local, Mode};
 use crate::report::{projection_names, projection_sql};
 use crate::schema::{render_key, scaled_granularity, Table};
-use crate::sql::{self, quote_ident, quote_str};
+use crate::sql::{self, last_name, quote_ident, quote_str};
 use crate::workload::{first_line, Query};
 
 /// How a trial is measured, in words, for the record.
-pub const METHOD: [&str; 7] = [
+pub const METHOD: [&str; 8] = [
     "every ordering gets its own table: a single-threaded INSERT that keeps the row order of the data file and sorts as many rows in one block as memory allows, then OPTIMIZE TABLE ... FINAL when that left several parts in a partition or the engine merges rows by their key; the same inputs build the same table byte for byte",
     "the queries run unmodified with max_threads = 1 and use_query_condition_cache = 0, which makes the rows read the same on every run",
     "clickhouse-local runs in the time zone UTC, whatever the zone of the machine: a time written without a zone, in a query or in the data file, is read as UTC",
     "read_rows, read_bytes and marks (ProfileEvents['SelectedMarks']) come from system.query_log",
     "when the data file is a sample, EXPLAIN ESTIMATE says for each query with a LIMIT of its own and no JOIN how many rows its index selects; a query that read clearly fewer stopped at its LIMIT, and a note names it",
+    "every trial table has the projections of the table (table.projections); a query ClickHouse reads from a projection counts the rows it reads there, and trials[].read_from_projections names the projection",
     "a query that fails under an ordering is charged the whole table for that ordering",
     "projection_trial, when present: the table under the best ordering built once more, the same way, with the projections of summary.projection_candidates defined before the INSERT; what the queries read with a projection is measured on it",
 ];
@@ -38,6 +39,9 @@ pub struct QueryMetric {
     /// Fastest of the runs. Noisy on a laptop; the ranking does not use it.
     pub duration_ms: u64,
     pub error: Option<String>,
+    /// The projections ClickHouse read the query from, by name. Empty when it read the
+    /// table itself.
+    pub projections: Vec<String>,
 }
 
 impl QueryMetric {
@@ -74,6 +78,7 @@ struct LogRow {
     marks: u64,
     duration_ms: u64,
     exception: String,
+    projections: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -330,7 +335,7 @@ impl<'a> Bench<'a> {
         let keys: Vec<&[String]> = projections.iter().map(Vec::as_slice).collect();
         let add_projections: String = projections
             .iter()
-            .zip(projection_names(&keys))
+            .zip(projection_names(&keys, &self.table.projection_names()))
             .map(|(order, name)| format!("{}\n", projection_sql(&target, &name, order)[0]))
             .collect();
         let columns = self
@@ -452,7 +457,7 @@ impl<'a> Bench<'a> {
         let read_back = format!(
             "SELECT if(query_kind = 'Set', query, '') AS set, type = 'QueryFinish' AS ok, \
              read_rows, read_bytes, ProfileEvents['SelectedMarks'] AS marks, \
-             query_duration_ms AS duration_ms, exception \
+             query_duration_ms AS duration_ms, exception, projections \
              FROM system.query_log \
              WHERE type != 'QueryStart' \
              ORDER BY query_start_time_microseconds, event_time_microseconds \
@@ -489,12 +494,15 @@ impl<'a> Bench<'a> {
                 selected_rows: selected[index],
                 duration_ms: u64::MAX,
                 error: None,
+                projections: Vec::new(),
             });
             if row.ok == 1 {
                 slot.read_rows = row.read_rows;
                 slot.read_bytes = row.read_bytes;
                 slot.marks = row.marks;
                 slot.duration_ms = slot.duration_ms.min(row.duration_ms);
+                // The query log names a projection as database.table.projection.
+                slot.projections = row.projections.iter().map(|p| last_name(p)).collect();
             } else {
                 slot.error = Some(first_line(&row.exception));
             }
@@ -518,6 +526,7 @@ impl<'a> Bench<'a> {
                         "did not run: clickhouse-local rejected the statement before execution"
                             .to_string(),
                     ),
+                    projections: Vec::new(),
                 },
             })
             .collect();
@@ -584,6 +593,7 @@ mod tests {
                 column("day", "MATERIALIZED"),
             ],
             clauses: Default::default(),
+            projections: Vec::new(),
             notes: Vec::new(),
         };
         let file = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();

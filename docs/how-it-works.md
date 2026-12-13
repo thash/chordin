@@ -37,9 +37,30 @@ other orders of the existing key columns.
 ## What a trial does
 
 chordin creates the table as you defined it, with the candidate `ORDER BY`. It keeps the
-columns with their types, defaults and codecs, the engine and its arguments, and
-`PARTITION BY`. `Shared*MergeTree` and `Replicated*MergeTree` become their plain
-counterparts.
+columns with their types, defaults and codecs, the engine and its arguments,
+`PARTITION BY`, and the projections of the table. `Shared*MergeTree` and
+`Replicated*MergeTree` become their plain counterparts.
+
+The projections are there because the real table answers some queries from them. A lookup
+that a projection of the table serves reads little under every ordering. Without the
+projection, the trials would count it as a scan of the whole table, and the ranking would
+lean toward a key the table does not need. When ClickHouse reads a query from a
+projection of the table, the rows it read there are the rows chordin counts, and the
+query's row in the report ends with `from projection` and the name. Building the
+projections takes time in every trial: one that is `SELECT * ... ORDER BY ...` about
+doubles it.
+
+The skip indexes of the table are left out, and a note says so when the table has some.
+What a skip index rules out depends on where the values lie among the sorted rows, and a
+sample changes that. In a test with 7 million rows, a lookup through a bloom filter read
+13% of the full table and 2.1% of a sample of one row in seven: a block of the sample holds
+fewer rows, so fewer blocks hold a given value. A query that a skip index serves reads more
+in the trials than on the real table, under every ordering.
+
+A projection that keeps `_part_offset` is left out for the same reason. ClickHouse uses it
+the way it uses a skip index, to pick the granules of the table to read: the same lookup
+through such a projection read 13% of the full table and 3.3% of a sample of one row in
+five.
 
 It then inserts the sample on one thread, in the row order of the file, and sorts as much
 of it in one block as fits in about a tenth of the machine's memory. A sample that fits is
@@ -150,6 +171,11 @@ larger share of the sample. On a table of 2,000,000 rows, `WHERE user_id = 77 LI
 own, outside any subquery, and no `JOIN`, and a note names the queries that read clearly
 fewer: they stopped before the end. Their share of the table is lower than the report shows,
 by up to the sampling ratio.
+
+A projection with `GROUP BY` does not shrink with the sample this way. It keeps one row per
+group, and a sample has more groups per row than the full table. A query that is read from
+such a projection reads a larger share of the sample: in a test with 7 million rows and
+2 million groups, 79% of a sample of one row in seven against 28% of the full table.
 
 ## Sizes on disk
 

@@ -103,7 +103,7 @@ The record is the format for scripts and coding agents. [docs/record.md](docs/re
 - chordin runs queries in `clickhouse local` with your permissions. SQL can read and write files and open network connections. Read a schema or queries file that someone else wrote before you use it.
 - The ranking counts rows read, not the clock time. Time your queries on the rebuilt table before you switch.
 - Without `--table-rows`, a selective query reads a larger share of the sample than it reads of the full table.
-- The trial tables keep `PARTITION BY`. They leave out the skip indexes and projections your table has, `TTL`, `SAMPLE BY` and a `PRIMARY KEY` that is shorter than the `ORDER BY`.
+- The trial tables keep `PARTITION BY` and the projections your table has. They leave out its skip indexes, projections that keep `_part_offset`, `TTL`, `SAMPLE BY` and a `PRIMARY KEY` that is shorter than the `ORDER BY`.
 - chordin is designed for the plain `MergeTree` and `SharedMergeTree`. Take care when you apply chordin's suggestion to other engines such as `ReplacingMergeTree`, where the key also decides which rows are the same row.
 - The queries run on one thread. On a server with many threads, a query with `LIMIT` that stops early may read more rows than chordin reports. On a sample, such a query reads a larger share than it reads of the full table, and a note names it.
 - A time without a zone, like `'2026-01-02 03:00:00'`, is read as UTC. If your server runs in another zone, such a query can read other rows in the trial.

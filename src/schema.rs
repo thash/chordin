@@ -1,6 +1,7 @@
 //! The table under test: read from a CREATE TABLE statement, described by clickhouse-local,
 //! and rebuilt with a different ORDER BY for every trial.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -56,6 +57,14 @@ impl Column {
     }
 }
 
+/// A projection of the table, as `system.projections` describes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Projection {
+    pub name: String,
+    /// The SELECT between the parentheses of `PROJECTION name (...)`.
+    pub query: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct TableRow {
     engine: String,
@@ -65,7 +74,25 @@ struct TableRow {
     primary_key: String,
     sampling_key: String,
     skip_indexes: u64,
-    projections: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectionRow {
+    name: String,
+    query: String,
+    /// `WITH SETTINGS (...)` of the projection. Builds that have no such clause have no
+    /// such column either.
+    #[serde(default)]
+    settings: BTreeMap<String, String>,
+}
+
+/// One line of what clickhouse-local says about the scratch table.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Described {
+    Table(TableRow),
+    Column(Column),
+    Projection(ProjectionRow),
 }
 
 /// Parts of the definition that the trial tables leave out and that matter to the copy the
@@ -88,6 +115,10 @@ pub struct Clauses {
     /// The engine as the statement names it, when it is a Replicated one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub replicated: String,
+    /// Names of the projections that keep `_part_offset`: the trial tables leave them
+    /// out, and the copy has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointer_projections: Vec<String>,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -117,7 +148,12 @@ pub struct Table {
     /// See [`Clauses`].
     #[serde(default, skip_serializing_if = "Clauses::is_empty")]
     pub clauses: Clauses,
-    /// Parts of the definition the trial tables do not reproduce.
+    /// The projections of the table that every trial table has too: all but the ones that
+    /// keep `_part_offset`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projections: Vec<Projection>,
+    /// What the trial tables take over from the definition besides the columns, and the
+    /// parts of it they do not reproduce.
     pub notes: Vec<String>,
 }
 
@@ -221,12 +257,26 @@ fn without_server_part(statement: &str, error: &str) -> Option<(String, &'static
     None
 }
 
-/// Settings that change how a sorting key behaves and exist in every build.
-const CARRIED_SETTINGS: [&str; 3] = [
+/// Table settings the trial tables keep, because they change what a query reads: how the
+/// sorting key and its granules behave, and whether a merge keeps the projections of a
+/// table that drops or combines rows. They are read back from the scratch table, so the
+/// build at hand knows each of them.
+const CARRIED_SETTINGS: [&str; 4] = [
     "index_granularity",
     "index_granularity_bytes",
     "allow_nullable_key",
+    "deduplicate_merge_projection_mode",
 ];
+
+/// `projection p`, `projections p and q`, or `12 projections` when the names are many.
+fn named_projections(names: &[&str]) -> String {
+    match names {
+        [name] => format!("projection {}", name),
+        [first, second] => format!("projections {} and {}", first, second),
+        [first, second, third] => format!("projections {}, {} and {}", first, second, third),
+        _ => format!("{} projections", names.len()),
+    }
+}
 
 /// The default of `index_granularity_bytes`: a granule ends at this many bytes of rows
 /// when that comes before `index_granularity` rows.
@@ -326,28 +376,34 @@ impl Table {
             }
         }
 
+        // The projections are read with `*`: the column that holds their own settings is
+        // not in every build.
         let describe = format!(
-            "SELECT engine, engine_full, partition_key, sorting_key, primary_key, sampling_key, \
-             (SELECT count() FROM system.data_skipping_indices WHERE database = {db} AND table = {table}) AS skip_indexes, \
-             (SELECT count() FROM system.projections WHERE database = {db} AND table = {table}) AS projections \
+            "SELECT 'table' AS kind, engine, engine_full, partition_key, sorting_key, primary_key, sampling_key, \
+             (SELECT count() FROM system.data_skipping_indices WHERE database = {db} AND table = {table}) AS skip_indexes \
              FROM system.tables WHERE database = {db} AND name = {table} \
              FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0;\n\
-             SELECT name, type, default_kind, default_expression, compression_codec \
+             SELECT 'column' AS kind, name, type, default_kind, default_expression, compression_codec \
              FROM system.columns WHERE database = {db} AND table = {table} \
-             ORDER BY position FORMAT JSONEachRow;\n",
+             ORDER BY position FORMAT JSONEachRow;\n\
+             SELECT 'projection' AS kind, * \
+             FROM system.projections WHERE database = {db} AND table = {table} \
+             FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0;\n",
             db = sql::quote_str(&database),
             table = sql::quote_str(&name)
         );
         let out = local.run(&scratch, &describe, Mode::Strict)?;
-        let mut lines = out.lines().filter(|l| !l.trim().is_empty());
-        let first = lines
-            .next()
-            .ok_or_else(|| anyhow!("table {}.{} was not created", database, name))?;
-        let row: TableRow =
-            serde_json::from_str(first).context("unexpected system.tables output")?;
-        let columns: Vec<Column> = lines
-            .map(|l| serde_json::from_str::<Column>(l).context("unexpected system.columns output"))
-            .collect::<Result<_>>()?;
+        let mut row: Option<TableRow> = None;
+        let mut columns: Vec<Column> = Vec::new();
+        let mut projection_rows: Vec<ProjectionRow> = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str(line).context("unexpected output of the system tables")? {
+                Described::Table(found) => row = Some(found),
+                Described::Column(column) => columns.push(column),
+                Described::Projection(projection) => projection_rows.push(projection),
+            }
+        }
+        let row = row.ok_or_else(|| anyhow!("table {}.{} was not created", database, name))?;
 
         let engine_clause = sql::find_engine(&format!("ENGINE = {}", row.engine_full));
         let engine_args = engine_clause.map(|c| c.args).unwrap_or_default();
@@ -432,12 +488,52 @@ impl Table {
                 row.skip_indexes
             ));
         }
-        if row.projections > 0 {
+        // A projection that keeps `_part_offset` points back into the rows of the table,
+        // and ClickHouse uses it the way it uses a skip index: to pick the granules of the
+        // table to read. It stays out of the trial tables for the same reason.
+        let (pointers, projection_rows): (Vec<ProjectionRow>, Vec<ProjectionRow>) = projection_rows
+            .into_iter()
+            .partition(|p| sql::mentions(&p.query, "_part_offset"));
+        clauses.pointer_projections = pointers.iter().map(|p| p.name.clone()).collect();
+        if !pointers.is_empty() {
+            let names: Vec<&str> = pointers.iter().map(|p| p.name.as_str()).collect();
+            let one = pointers.len() == 1;
             notes.push(format!(
-                "{} projection(s) not carried over to the trial tables; queries they serve read more here than on the real table",
-                row.projections
+                "{} not carried over to the trial tables: {} _part_offset and {} like a skip index, as a pointer into the table's rows; queries {} read more here than on the real table",
+                named_projections(&names),
+                if one { "it keeps" } else { "they keep" },
+                if one { "works" } else { "work" },
+                if one { "it serves" } else { "they serve" },
             ));
         }
+        if !projection_rows.is_empty() {
+            let names: Vec<&str> = projection_rows.iter().map(|p| p.name.as_str()).collect();
+            notes.push(format!(
+                "every trial table is built with the table's {}, as the real table is",
+                named_projections(&names)
+            ));
+        }
+        for projection in &projection_rows {
+            if !projection.settings.is_empty() {
+                let own: Vec<String> = projection
+                    .settings
+                    .iter()
+                    .map(|(name, value)| format!("{} = {}", name, value))
+                    .collect();
+                notes.push(format!(
+                    "projection {} has settings of its own ({}); the trial tables build it with the settings of the table",
+                    projection.name,
+                    own.join(", ")
+                ));
+            }
+        }
+        let projections = projection_rows
+            .into_iter()
+            .map(|p| Projection {
+                name: p.name,
+                query: p.query,
+            })
+            .collect();
 
         Ok(Table {
             database,
@@ -449,6 +545,7 @@ impl Table {
             settings,
             columns,
             clauses,
+            projections,
             notes,
         })
     }
@@ -459,6 +556,16 @@ impl Table {
             sql::quote_ident(&self.database),
             sql::quote_ident(&self.name)
         )
+    }
+
+    /// The names of the projections the table has, those the trial tables leave out
+    /// among them.
+    pub fn projection_names(&self) -> Vec<&str> {
+        self.projections
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(self.clauses.pointer_projections.iter().map(String::as_str))
+            .collect()
     }
 
     /// For every engine but plain MergeTree the sorting key also decides which rows count as
@@ -501,10 +608,12 @@ impl Table {
     }
 
     /// The CREATE TABLE statement of a trial table: the definition with another ORDER BY.
-    /// `granule_rows` replaces the table's `index_granularity` when the trial table holds a
-    /// sample (see [`scaled_granularity`]); the byte limit of a granule shrinks with it.
+    /// The projections are written out again from what `system.projections` says about
+    /// them. `granule_rows` replaces the table's `index_granularity` when the trial table
+    /// holds a sample (see [`scaled_granularity`]); the byte limit of a granule shrinks
+    /// with it.
     pub fn create_sql(&self, key: &[String], granule_rows: Option<u64>) -> String {
-        let columns: Vec<String> = self
+        let mut columns: Vec<String> = self
             .columns
             .iter()
             .map(|c| {
@@ -524,6 +633,13 @@ impl Table {
                 line
             })
             .collect();
+        columns.extend(self.projections.iter().map(|projection| {
+            format!(
+                "    PROJECTION {} ({})",
+                sql::quote_ident(&projection.name),
+                projection.query
+            )
+        }));
         let mut ddl = format!(
             "CREATE TABLE {} (\n{}\n) ENGINE = {}",
             self.qualified(),
@@ -662,6 +778,7 @@ mod tests {
                 column("m", "UInt8", "MATERIALIZED"),
             ],
             clauses: Clauses::default(),
+            projections: Vec::new(),
             notes: Vec::new(),
         };
         assert_eq!(
@@ -729,6 +846,7 @@ mod tests {
             settings: sql::split_top_level(settings, b','),
             columns: Vec::new(),
             clauses: Default::default(),
+            projections: Vec::new(),
             notes: Vec::new(),
         };
         assert!(table("index_granularity = 1024, allow_nullable_key = true").allows_nullable_key());
@@ -746,6 +864,51 @@ mod tests {
         assert_eq!(setting_number("0"), Some(0));
         assert_eq!(setting_number("2.5"), None);
         assert_eq!(setting_number("many"), None);
+    }
+
+    #[test]
+    fn keeps_the_projections() {
+        let table = Table {
+            database: "d".to_string(),
+            name: "t".to_string(),
+            engine: "MergeTree".to_string(),
+            engine_args: Vec::new(),
+            partition_key: String::new(),
+            sorting_key: vec!["a".to_string()],
+            settings: Vec::new(),
+            columns: vec![column("a", "UInt32", ""), column("b", "String", "")],
+            clauses: Clauses::default(),
+            projections: vec![
+                Projection {
+                    name: "by_b".to_string(),
+                    query: "SELECT * ORDER BY b".to_string(),
+                },
+                Projection {
+                    name: "per-b".to_string(),
+                    query: "SELECT b, count() GROUP BY b".to_string(),
+                },
+            ],
+            notes: Vec::new(),
+        };
+        assert_eq!(
+            table.create_sql(&["b".to_string()], None),
+            "CREATE TABLE `d`.`t` (\n    `a` UInt32,\n    `b` String,\n    PROJECTION `by_b` (SELECT * ORDER BY b),\n    PROJECTION `per-b` (SELECT b, count() GROUP BY b)\n) ENGINE = MergeTree ORDER BY (b) SETTINGS enable_vertical_merge_algorithm = 0"
+        );
+        // A record written before the trial tables had them reads as a table with none.
+        let old = r#"{"database":"d","name":"t","engine":"MergeTree","engine_args":[],"partition_key":"","sorting_key":["a"],"settings":[],"columns":[],"notes":[]}"#;
+        let read: Table = serde_json::from_str(old).unwrap();
+        assert!(read.projections.is_empty());
+    }
+
+    #[test]
+    fn names_the_projections_the_trial_tables_keep() {
+        assert_eq!(named_projections(&["p"]), "projection p");
+        assert_eq!(named_projections(&["p", "q"]), "projections p and q");
+        assert_eq!(
+            named_projections(&["p", "q", "r"]),
+            "projections p, q and r"
+        );
+        assert_eq!(named_projections(&["p", "q", "r", "s"]), "4 projections");
     }
 
     #[test]

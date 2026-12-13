@@ -249,6 +249,9 @@ pub struct QueryChange {
     /// The least any ordering reads for this query, and the first ordering that does.
     pub least_rows: u64,
     pub least_order_by: Vec<String>,
+    /// The projections of the table ClickHouse reads the query from under the best
+    /// ordering. Empty when it reads the table itself.
+    pub best_projections: Vec<String>,
 }
 
 /// Everything the reports say about a run, worked out once.
@@ -337,6 +340,7 @@ pub fn analyze(outcome: &Outcome) -> Result<Analysis> {
                 fails_under_best: outcome.trials[best].queries[i].error.is_some(),
                 least_rows: read(least),
                 least_order_by: outcome.trials[least].key.clone(),
+                best_projections: outcome.trials[best].queries[i].projections.clone(),
             }
         })
         .collect();
@@ -605,16 +609,21 @@ fn key_digits(key: &[String]) -> String {
 }
 
 /// One name for each of `keys`, for projections of one table: `projection_name`, and for
-/// a key whose name another key before it already has, that name with the digits of the
-/// key at its end. `(a, b)` and `(a_b)` are both `by_a_b` on their own, as are the
-/// columns `A` and `a`. The same key gets the same name wherever it stands in the list.
-pub fn projection_names(keys: &[&[String]]) -> Vec<String> {
+/// a key whose name is in use, that name with the digits of the key at its end. A name is
+/// in use when another key before it has it, or when it is one of `taken`, the names of
+/// the projections the table already has. `(a, b)` and `(a_b)` are both `by_a_b` on their
+/// own, as are the columns `A` and `a`. The same key gets the same name wherever it stands
+/// in the list.
+pub fn projection_names(keys: &[&[String]], taken: &[&str]) -> Vec<String> {
     let mut given: Vec<(&[String], String)> = Vec::new();
     for key in keys {
         if given.iter().any(|(named, _)| named == key) {
             continue;
         }
-        let in_use = |name: &str| given.iter().any(|(_, n)| n.eq_ignore_ascii_case(name));
+        let in_use = |name: &str| {
+            taken.iter().any(|t| t.eq_ignore_ascii_case(name))
+                || given.iter().any(|(_, n)| n.eq_ignore_ascii_case(name))
+        };
         let plain = projection_name(key);
         let mut name = plain.clone();
         if in_use(&name) {
@@ -633,10 +642,11 @@ pub fn projection_names(keys: &[&[String]]) -> Vec<String> {
         .collect()
 }
 
-/// The names of the projections the hints propose, one per hint.
-pub fn hint_names(hints: &[Hint]) -> Vec<String> {
+/// The names of the projections the hints propose for `table`, one per hint. None of them
+/// is the name of a projection the table has.
+pub fn hint_names(hints: &[Hint], table: &Table) -> Vec<String> {
     let keys: Vec<&[String]> = hints.iter().map(|h| h.better_order_by.as_slice()).collect();
-    projection_names(&keys)
+    projection_names(&keys, &table.projection_names())
 }
 
 /// Statements that add a projection called `name`, sorted by `key`, to the table named
@@ -710,6 +720,7 @@ pub(crate) mod tests {
                 settings: Vec::new(),
                 columns: Vec::new(),
                 clauses: Default::default(),
+                projections: Vec::new(),
                 notes: Vec::new(),
             },
             queries: queries
@@ -734,6 +745,7 @@ pub(crate) mod tests {
                             selected_rows: None,
                             duration_ms: 1,
                             error: None,
+                            projections: Vec::new(),
                         })
                         .collect(),
                     rows: 1000,
@@ -815,7 +827,7 @@ pub(crate) mod tests {
         };
         let names = |list: &[&[&str]]| {
             let owned = keys(list);
-            projection_names(&owned.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            projection_names(&owned.iter().map(Vec::as_slice).collect::<Vec<_>>(), &[])
         };
         let got = names(&[&["a", "b"], &["a_b"], &["a", "b"], &["A_B"], &["c"]]);
         assert_eq!(got[0], "by_a_b");
@@ -827,6 +839,19 @@ pub(crate) mod tests {
             got
         );
         assert_eq!(got[4], "by_c");
+
+        // A name the table already uses for a projection of its own is not given again.
+        let owned = keys(&[&["user_id"], &["day"]]);
+        let got = projection_names(
+            &owned.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            &["By_User_Id", "other"],
+        );
+        assert!(
+            got[0].starts_with("by_user_id_") && got[0].len() == "by_user_id_".len() + 4,
+            "{:?}",
+            got
+        );
+        assert_eq!(got[1], "by_day");
     }
 
     #[test]

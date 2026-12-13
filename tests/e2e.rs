@@ -740,3 +740,179 @@ fn reads_times_as_utc_on_any_machine() {
     assert!(utc < 0.02, "the query reads {}", utc);
     assert_eq!(utc, tokyo);
 }
+
+#[test]
+fn keeps_the_projections_of_the_table() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("carried", bin);
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE DATABASE IF NOT EXISTS shop;\n\
+         CREATE TABLE shop.events (\n\
+             id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64,\n\
+             INDEX `value filter` value TYPE bloom_filter(0.001) GRANULARITY 1,\n\
+             PROJECTION by_id (SELECT * ORDER BY id),\n\
+             PROJECTION `per-kind` (SELECT kind, count(), sum(value) GROUP BY kind)\n\
+         ) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') ORDER BY day;\n",
+    );
+    // q1 is the one the sorting key decides. q2 is a lookup the projection by_id answers
+    // and q3 the aggregation the projection per-kind holds: neither needs the sorting key.
+    // q4 is a lookup the skip index would narrow down, and the trial tables have no skip
+    // indexes.
+    let queries = fixture.write(
+        "queries.sql",
+        "SELECT count(), sum(value) FROM shop.events WHERE tenant = 42;\n\
+         SELECT * FROM shop.events WHERE id = 123456;\n\
+         SELECT kind, count(), sum(value) FROM shop.events GROUP BY kind;\n\
+         SELECT count() FROM shop.events WHERE value = 1000;\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string(), "day".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+
+    let names = |list: &[String]| list.join(",");
+    assert_eq!(outcome.table.projections.len(), 2);
+    assert_eq!(outcome.table.projections[0].name, "by_id");
+    assert_eq!(outcome.table.projections[1].name, "per-kind");
+    assert!(
+        outcome.notes.iter().any(|n| n
+            == "every trial table is built with the table's projections by_id and per-kind, as the real table is"),
+        "{:?}",
+        outcome.notes
+    );
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|n| n.starts_with("1 skip index(es) not carried over")),
+        "{:?}",
+        outcome.notes
+    );
+    assert!(!outcome
+        .notes
+        .iter()
+        .any(|n| n.contains("projection(s) not")));
+
+    assert!(outcome.trials.len() >= 5, "{} trials", outcome.trials.len());
+    for trial in &outcome.trials {
+        let read: Vec<u64> = trial.queries.iter().map(|q| q.read_rows).collect();
+        // Whatever the sorting key is: the lookup reads a granule or two of by_id and the
+        // aggregation the five rows of per-kind.
+        assert_eq!(
+            names(&trial.queries[1].projections),
+            "by_id",
+            "{:?}",
+            trial.key
+        );
+        assert!(read[1] <= 2 * 8192, "{:?}: q2 read {}", trial.key, read[1]);
+        assert_eq!(
+            names(&trial.queries[2].projections),
+            "per-kind",
+            "{:?}",
+            trial.key
+        );
+        assert!(read[2] <= 5, "{:?}: q3 read {}", trial.key, read[2]);
+        assert!(trial.queries[3].projections.is_empty(), "{:?}", trial.key);
+        assert_eq!(read[3], 300_000, "{:?}", trial.key);
+        assert_eq!(trial.rows, 300_000);
+    }
+    // The sorting key still decides q1.
+    let a = report::analyze(&outcome).unwrap();
+    assert_eq!(outcome.trials[a.best].key[0], "tenant");
+    assert_eq!(outcome.trials[a.current].queries[0].read_rows, 300_000);
+    assert!(outcome.trials[a.best].queries[0].read_rows < 30_000);
+    assert_eq!(a.unaffected, [1, 2, 3]);
+    assert!(a.hints.is_empty(), "{:?}", a.hints);
+
+    let report = text::render(&outcome, 5, Style { color: false }).unwrap();
+    assert!(report.contains("from projection by_id"), "{}", report);
+    assert!(report.contains("from projection per-kind"), "{}", report);
+
+    let written = record::write(&outcome).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["table"]["projections"][1]["name"], "per-kind");
+    assert_eq!(json["trials"][0]["read_from_projections"][1][0], "by_id");
+    assert_eq!(
+        json["trials"][0]["read_from_projections"][0]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        json["summary"]["queries"][2]["best_reads_projections"][0],
+        "per-kind"
+    );
+    let again = record::read(&written).unwrap();
+    assert_eq!(record::write(&again).unwrap(), written);
+
+    // The copy the report suggests has the projections and the index of the table.
+    let mut statements: Vec<String> = json["summary"]["rebuild_sql"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    statements.push(
+        "SELECT throwIf(count() != 2) FROM system.projections \
+         WHERE database = 'shop' AND table = 'events_chordin' FORMAT Null;\n\
+         SELECT throwIf(count() != 1) FROM system.data_skipping_indices \
+         WHERE database = 'shop' AND table = 'events_chordin' FORMAT Null;"
+            .to_string(),
+    );
+    fixture.check_statements(&schema, &statements);
+}
+
+#[test]
+fn leaves_out_a_projection_that_points_into_the_table() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("pointer", bin);
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE TABLE shop.events (\n\
+             id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64,\n\
+             PROJECTION by_id (SELECT * ORDER BY id),\n\
+             PROJECTION id_offsets (SELECT _part_offset ORDER BY id)\n\
+         ) ENGINE = MergeTree ORDER BY day;\n",
+    );
+    let queries = fixture.write(
+        "queries.sql",
+        "SELECT count(), sum(value) FROM shop.events WHERE tenant = 42;\n\
+         SELECT * FROM shop.events WHERE id = 123456;\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = match try_orderings(&opts) {
+        Ok(outcome) => outcome,
+        // Builds from before a projection could keep _part_offset.
+        Err(error) if format!("{:#}", error).contains("does not run on clickhouse-local") => {
+            eprintln!("skipped: this clickhouse has no _part_offset in projections");
+            return;
+        }
+        Err(error) => panic!("{:#}", error),
+    };
+    let kept: Vec<&str> = outcome
+        .table
+        .projections
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(kept, ["by_id"]);
+    // A projection chordin proposes must not get the name of either.
+    assert_eq!(outcome.table.clauses.pointer_projections, ["id_offsets"]);
+    assert_eq!(outcome.table.projection_names(), ["by_id", "id_offsets"]);
+    for expected in [
+        "projection id_offsets not carried over to the trial tables: it keeps _part_offset",
+        "every trial table is built with the table's projection by_id, as the real table is",
+    ] {
+        assert!(
+            outcome.notes.iter().any(|n| n.starts_with(expected)),
+            "missing {:?} in {:?}",
+            expected,
+            outcome.notes
+        );
+    }
+    for trial in &outcome.trials {
+        assert_eq!(trial.queries[1].projections, ["by_id"], "{:?}", trial.key);
+    }
+}

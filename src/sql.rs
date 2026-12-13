@@ -644,6 +644,25 @@ fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
     }
 }
 
+/// The last name of `a.b.c`, where each name may be quoted: `per-kind` for
+/// ``shop.events.`per-kind` ``. The text as it is when it does not read as dotted names.
+pub fn last_name(dotted: &str) -> String {
+    let b = dotted.as_bytes();
+    let mut i = 0;
+    loop {
+        let Some((name, next)) = read_ident(dotted, i) else {
+            return dotted.to_string();
+        };
+        if next == b.len() {
+            return name;
+        }
+        if b[next] != b'.' {
+            return dotted.to_string();
+        }
+        i = next + 1;
+    }
+}
+
 /// `(database, table)` of a CREATE TABLE statement, or None for any other statement.
 pub fn parse_table_name(stmt: &str) -> Option<(Option<String>, String)> {
     table_name_span(stmt).map(|(database, table, _)| (database, table))
@@ -862,6 +881,17 @@ pub fn quote_str(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_of_dotted_names() {
+        assert_eq!(last_name("shop.events.by_id"), "by_id");
+        assert_eq!(last_name("shop.events.`per-kind`"), "per-kind");
+        assert_eq!(last_name("`my db`.`t.1`.`a\\`b`"), "a`b");
+        assert_eq!(last_name("by_id"), "by_id");
+        assert_eq!(last_name("shop.events."), "shop.events.");
+        assert_eq!(last_name("not a name"), "not a name");
+        assert_eq!(last_name(""), "");
+    }
 
     #[test]
     fn splits_on_plain_semicolons_only() {

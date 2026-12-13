@@ -290,6 +290,10 @@ fn printable_copy(outcome: &Outcome) -> Outcome {
     clean_all(&mut table.sorting_key);
     clean_all(&mut table.settings);
     clean_all(&mut table.notes);
+    for projection in &mut table.projections {
+        clean(&mut projection.name);
+        clean(&mut projection.query);
+    }
     for column in &mut table.columns {
         for text in [
             &mut column.name,
@@ -311,6 +315,12 @@ fn printable_copy(outcome: &Outcome) -> Outcome {
             if let Some(error) = &mut metric.error {
                 clean(error);
             }
+            clean_all(&mut metric.projections);
+        }
+    }
+    if let Some(check) = &mut copy.projection_check {
+        for metric in &mut check.trial.queries {
+            clean_all(&mut metric.projections);
         }
     }
     clean_all(&mut copy.current);
@@ -628,6 +638,21 @@ fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
         if a.hints.iter().any(|h| h.query == query.label) {
             row.push(cell("projection candidate", Tone::Today));
         }
+        // A projection the table already has answers this query under the best ordering.
+        // ClickHouse also lists what it keeps about every part of any table as a projection
+        // (`_statistics_projection`); that one is there under every ordering.
+        let of_the_table: Vec<&str> = query
+            .best_projections
+            .iter()
+            .filter(|name| outcome.table.projections.iter().any(|p| &p.name == *name))
+            .map(String::as_str)
+            .collect();
+        if !of_the_table.is_empty() {
+            row.push(cell(
+                format!("from projection {}", of_the_table.join(", ")),
+                Tone::Dim,
+            ));
+        }
         rows.push(row);
     }
     out.push('\n');
@@ -637,7 +662,7 @@ fn queries(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     // The label and the filter, then whatever follows the last column of numbers.
     out.push_str(&render_table(
         &rows,
-        &[0, 1, numbers, numbers + 1],
+        &[0, 1, numbers, numbers + 1, numbers + 2],
         "  ",
         style,
     ));
@@ -776,7 +801,7 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
     // On an engine that merges rows by their key a projection needs more thought than two
     // statements, so for those the finding is stated and the statements are left out.
     let statements = !outcome.table.fixed_key_set();
-    for (hint, name) in a.hints.iter().zip(hint_names(&a.hints)) {
+    for (hint, name) in a.hints.iter().zip(hint_names(&a.hints, &outcome.table)) {
         let finding = format!(
             "{} reads {} of the table under {}, and {} of a table sorted by {}.",
             hint.query,
@@ -1064,6 +1089,28 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
+    }
+
+    #[test]
+    fn names_only_the_projections_of_the_table() {
+        let mut outcome = crate::report::tests::outcome(
+            &[
+                "SELECT sum(c) FROM d.t",
+                "SELECT count() FROM d.t WHERE b = 1",
+            ],
+            &[(&["a"], &[1, 10], 10), (&[], &[1, 10], 10)],
+        );
+        outcome.table.projections = vec![crate::schema::Projection {
+            name: "by_b".to_string(),
+            query: "SELECT * ORDER BY b".to_string(),
+        }];
+        for trial in &mut outcome.trials {
+            trial.queries[0].projections = vec!["_statistics_projection".to_string()];
+            trial.queries[1].projections = vec!["by_b".to_string()];
+        }
+        let text = render(&outcome, 10, Style { color: false }).unwrap();
+        assert!(text.contains("from projection by_b"), "{}", text);
+        assert!(!text.contains("_statistics_projection"), "{}", text);
     }
 
     #[test]

@@ -19,11 +19,12 @@ use crate::workload::{valid_weight, Query, MAX_WEIGHT};
 
 const FORMAT: &str = "chordin-record/1";
 
-const HOW_TO_READ: [&str; 10] = [
+const HOW_TO_READ: [&str; 11] = [
     "summary holds the conclusions; everything in it is derived from trials and can be recomputed",
     "read_share: share of the table's rows the queries read under an ordering, averaged over the queries by weight (0.27 = 27%); lower is better and the ranking sorts by it",
     "trials: one line per ordering, best first; orderings whose read_share prints the same are a tie, which goes to the shorter key, then to the smaller table on disk",
     "trials[].read_rows, read_bytes, marks, duration_ms, errors: one entry per query, in the order of queries",
+    "trials[].read_from_projections, when present: per query, the projections ClickHouse read it from under that ordering, by name; an empty list is a query read from the table itself; the trial tables have the projections of the table, which are in table.projections, and a name that is not among them, such as _statistics_projection, is what ClickHouse keeps about the parts of any table; summary.queries[].best_reads_projections is the same for the best ordering",
     "trials[].rank is the number the report for people prints; it is null for an ordering that reads no less than a shorter ordering it extends, which that report leaves out",
     "bytes_on_disk and every row count are those of the trial tables, which hold run.sample_rows rows; when run.table_rows is set the data file is a sample and granules were shrunk to run.granule_rows rows to keep pruning as fine as on the real table; read shares measured that way carry over to the real table, the difference in bytes_on_disk between two orderings does not, because the real table has longer runs of equal values to compress",
     "duration_ms is wall time on the machine that ran the trials, single-threaded; it is not used for the ranking",
@@ -64,6 +65,9 @@ struct QuerySummary {
     reads_less_by: Option<f64>,
     least_rows: u64,
     least_order_by: Vec<String>,
+    /// The projections of the table the query is read from under the best ordering.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    best_reads_projections: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -127,6 +131,10 @@ struct TrialLine {
     /// Present when a query failed under this ordering: null for the queries that ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     errors: Vec<Option<String>>,
+    /// Present when ClickHouse read a query from a projection under this ordering: the
+    /// names per query, an empty list for the queries read from the table itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    read_from_projections: Vec<Vec<String>>,
 }
 
 /// The table under the best ordering with projections: a trial line, plus the sort order
@@ -215,6 +223,7 @@ pub fn write(outcome: &Outcome) -> Result<String> {
                     .map(|t| (t * 1e4).round() / 1e4),
                 least_rows: q.least_rows,
                 least_order_by: q.least_order_by.clone(),
+                best_reads_projections: q.best_projections.clone(),
             })
             .collect(),
         unaffected_queries: a
@@ -229,7 +238,7 @@ pub fn write(outcome: &Outcome) -> Result<String> {
         projection_candidates: a
             .hints
             .iter()
-            .zip(hint_names(&a.hints))
+            .zip(hint_names(&a.hints, &outcome.table))
             .map(|(h, name)| ProjectionCandidate {
                 query: h.query.clone(),
                 read_share_under_best: share(h.read_share_under_best),
@@ -270,6 +279,15 @@ pub fn write(outcome: &Outcome) -> Result<String> {
             duration_ms: column(|m| m.duration_ms),
             errors: if trial.queries.iter().any(|m| m.error.is_some()) {
                 trial.queries.iter().map(|m| m.error.clone()).collect()
+            } else {
+                Vec::new()
+            },
+            read_from_projections: if trial.queries.iter().any(|m| !m.projections.is_empty()) {
+                trial
+                    .queries
+                    .iter()
+                    .map(|m| m.projections.clone())
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -350,7 +368,9 @@ pub fn read(text: &str) -> Result<Outcome> {
         ]
         .iter()
         .all(|n| *n == queries)
-            && (line.errors.is_empty() || line.errors.len() == queries);
+            && (line.errors.is_empty() || line.errors.len() == queries)
+            && (line.read_from_projections.is_empty()
+                || line.read_from_projections.len() == queries);
         if !complete {
             bail!(
                 "the trial for ORDER BY ({}) does not have one entry per query",
@@ -365,6 +385,11 @@ pub fn read(text: &str) -> Result<Outcome> {
                 selected_rows: None,
                 duration_ms: line.duration_ms[i],
                 error: line.errors.get(i).cloned().flatten(),
+                projections: line
+                    .read_from_projections
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
         Ok(Trial {

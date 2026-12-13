@@ -896,6 +896,7 @@ mod tests {
             selected_rows,
             duration_ms: 0,
             error: None,
+            projections: Vec::new(),
         };
         // The index selected the whole data file, and the query stopped after 36 granules.
         assert!(stopped_early(&metric(29_628, Some(200_855))));
