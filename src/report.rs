@@ -558,21 +558,40 @@ pub fn and_list<S: AsRef<str>>(items: &[S]) -> String {
 }
 
 /// `by_postcode1` for `(postcode1)`, `by_toyyyymm_date_town` for `(toYYYYMM(date), town)`.
+///
+/// The name keeps the ASCII letters and digits of the key. A key with anything else in it
+/// that tells it from another key (`a-b` next to `a_b`, a column with a Japanese name) gets
+/// four hex digits made from its text at the end, so that two projections of one table
+/// never get the same name: `by_a_b_51f3`, `by_9c0e`.
 pub fn projection_name(key: &[String]) -> String {
-    let mut name = String::from("by");
+    let mut words: Vec<String> = Vec::new();
+    let mut lossy = false;
     for expr in key {
-        name.push('_');
         let mut word = String::new();
         for c in expr.chars() {
             if c.is_ascii_alphanumeric() {
                 word.push(c.to_ascii_lowercase());
-            } else if !word.ends_with('_') && !word.is_empty() {
+                continue;
+            }
+            // Brackets, commas, blanks and quotes shape an expression; they do not name it.
+            lossy |= !matches!(c, '_' | '(' | ')' | ',' | '`' | '"') && !c.is_whitespace();
+            if !word.ends_with('_') && !word.is_empty() {
                 word.push('_');
             }
         }
-        name.push_str(word.trim_end_matches('_'));
+        let word = word.trim_end_matches('_');
+        if !word.is_empty() {
+            words.push(word.to_string());
+        }
     }
-    name
+    if lossy {
+        // FNV-1a: the same text gives the same digits in every build.
+        let hash = key.join(", ").bytes().fold(0x811c_9dc5_u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        words.push(format!("{:04x}", hash & 0xffff));
+    }
+    format!("by_{}", words.join("_"))
 }
 
 /// Statements that add a projection sorted by `key` to the table named `target`.
@@ -717,6 +736,30 @@ pub(crate) mod tests {
         // Under the best ordering the query reads 10%, so there is no projection candidate.
         assert!(a.hints.is_empty());
         assert_eq!(a.with_projections, None);
+    }
+
+    #[test]
+    fn projection_names_tell_the_keys_apart() {
+        let name =
+            |key: &[&str]| projection_name(&key.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(name(&["postcode1"]), "by_postcode1");
+        assert_eq!(name(&["toYYYYMM(date)", "town"]), "by_toyyyymm_date_town");
+        assert_eq!(name(&["a_b"]), "by_a_b");
+        // Keys that the letters and digits alone do not tell apart.
+        let (dash, city, shop) = (name(&["`a-b`"]), name(&["`都市`"]), name(&["`店舗`"]));
+        assert!(
+            dash.starts_with("by_a_b_") && dash.len() == "by_a_b_".len() + 4,
+            "{}",
+            dash
+        );
+        assert!(
+            city.starts_with("by_") && city.len() == "by_".len() + 4,
+            "{}",
+            city
+        );
+        assert_ne!(city, shop);
+        assert_eq!(city, name(&["`都市`"]));
+        assert!(city.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
     }
 
     #[test]
