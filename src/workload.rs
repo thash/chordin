@@ -36,6 +36,8 @@ pub fn load(path: &Path) -> Result<(Vec<Query>, Vec<String>)> {
 pub fn parse(text: &str) -> (Vec<Query>, Vec<String>) {
     let mut queries = Vec::new();
     let mut notes = Vec::new();
+    // Some editors put a byte order mark in front of the text.
+    let text = text.trim_start_matches('\u{feff}');
     for statement in sql::split_statements(text) {
         let offset = sql::leading_code_offset(&statement);
         let body = &statement[offset..];
@@ -49,30 +51,62 @@ pub fn parse(text: &str) -> (Vec<Query>, Vec<String>) {
             ));
             continue;
         }
+        let label = format!("q{}", queries.len() + 1);
+        let weight = match weight_in(&statement[..offset]) {
+            None => 1.0,
+            Some(Ok(weight)) => weight,
+            Some(Err(written)) => {
+                notes.push(format!(
+                    "{} counts once: its weight is written as \"{}\", which is not a number above 0 and up to {}",
+                    label, written, MAX_WEIGHT
+                ));
+                1.0
+            }
+        };
         queries.push(Query {
-            label: format!("q{}", queries.len() + 1),
+            label,
             sql: body.to_string(),
-            weight: weight_in(&statement[..offset]).unwrap_or(1.0),
+            weight,
         });
     }
     (queries, notes)
 }
 
-/// Finds `weight: 12` or `weight = 12` in the comments in front of a statement.
-fn weight_in(comments: &str) -> Option<f64> {
+/// Finds `weight: 12` or `weight = 12` in the comments in front of a statement: the weight,
+/// or what stands in its place when that is not a weight a query can have. None when the
+/// comments say nothing about a weight.
+fn weight_in(comments: &str) -> Option<Result<f64, String>> {
     let lower = comments.to_ascii_lowercase();
-    // The first "weight" that is followed by a number counts; "-- lightweight lookup" is
-    // passed over.
-    lower.match_indices("weight").find_map(|(at, word)| {
-        let rest = lower[at + word.len()..].trim_start();
-        let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
-        let number: String = rest
-            .trim_start()
+    // The word "weight" with `:` or `=` after it. "-- lightweight lookup" and "-- no weight
+    // here" are passed over.
+    let mut refused = None;
+    for (at, word) in lower.match_indices("weight") {
+        if lower[..at]
             .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        number.parse::<f64>().ok().filter(|w| valid_weight(*w))
-    })
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let rest = lower[at + word.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else {
+            continue;
+        };
+        // What is written up to the next blank: `12`, `2.5`, `1e3`, and also `1,000` or
+        // `many`, which are not numbers.
+        let written = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches("*/");
+        match written.parse::<f64>() {
+            Ok(weight) if valid_weight(weight) => return Some(Ok(weight)),
+            _ => {
+                refused.get_or_insert_with(|| written.to_string());
+            }
+        }
+    }
+    refused.map(Err)
 }
 
 pub fn first_line(text: &str) -> String {
@@ -105,15 +139,42 @@ mod tests {
         assert_eq!(queries[2].weight, 3.0);
         assert_eq!(
             weight_in("-- lightweight lookup\n-- weight: 5\n"),
-            Some(5.0)
+            Some(Ok(5.0))
         );
         assert_eq!(weight_in("-- no number here: weight\n"), None);
+        assert_eq!(weight_in("-- lightweight: 5\n"), None);
+        assert_eq!(weight_in("/* weight=1e3 */"), Some(Ok(1000.0)));
+        assert_eq!(weight_in("-- weight: .5\n"), Some(Ok(0.5)));
         // A weight that is zero, or so large that the shares would stop being numbers,
-        // is not taken.
-        assert_eq!(weight_in("-- weight: 0\n"), None);
+        // is not taken, and neither is one that is not a number.
+        assert_eq!(weight_in("-- weight: 0\n"), Some(Err("0".to_string())));
+        assert_eq!(weight_in("-- weight: -5\n"), Some(Err("-5".to_string())));
         assert_eq!(
+            weight_in("-- weight: 1,000 calls\n"),
+            Some(Err("1,000".to_string()))
+        );
+        assert_eq!(weight_in("-- weight: 5x\n"), Some(Err("5x".to_string())));
+        assert_eq!(
+            weight_in("-- weight: 2500000000\n"),
+            Some(Err("2500000000".to_string()))
+        );
+        assert!(matches!(
             weight_in(&format!("-- weight: {}\n", "9".repeat(400))),
-            None
+            Some(Err(_))
+        ));
+        // A line that is not understood does not hide a weight on another line.
+        assert_eq!(weight_in("-- weight: many\n-- weight: 4\n"), Some(Ok(4.0)));
+    }
+
+    #[test]
+    fn says_which_weights_it_did_not_take() {
+        let text = "\u{feff}-- weight: 2500000000\nSELECT 1;\n-- weight: 7\nSELECT 2;\n";
+        let (queries, notes) = parse(text);
+        assert_eq!(queries.len(), 2);
+        assert_eq!((queries[0].weight, queries[1].weight), (1.0, 7.0));
+        assert_eq!(
+            notes,
+            ["q1 counts once: its weight is written as \"2500000000\", which is not a number above 0 and up to 1000000000"]
         );
     }
 }
