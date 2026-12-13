@@ -51,6 +51,15 @@ pub fn parse(text: &str) -> (Vec<Query>, Vec<String>) {
             ));
             continue;
         }
+        // The same file cannot be written once per ordering: the second run fails, and the
+        // query would count as the whole table under every ordering but the first.
+        if sql::find_keyword(body, "INTO OUTFILE").is_some() {
+            notes.push(format!(
+                "statement left out of the workload (INTO OUTFILE writes a file): {}",
+                first_line(body)
+            ));
+            continue;
+        }
         let label = format!("q{}", queries.len() + 1);
         let weight = match weight_in(&statement[..offset]) {
             None => 1.0,
@@ -164,6 +173,19 @@ mod tests {
         ));
         // A line that is not understood does not hide a weight on another line.
         assert_eq!(weight_in("-- weight: many\n-- weight: 4\n"), Some(Ok(4.0)));
+    }
+
+    #[test]
+    fn leaves_out_a_query_that_writes_a_file() {
+        let (queries, notes) =
+            parse("SELECT 1 INTO OUTFILE 'one.tsv';\nSELECT 'INTO OUTFILE' AS words;\n");
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].label, "q1");
+        assert_eq!(queries[0].sql, "SELECT 'INTO OUTFILE' AS words");
+        assert_eq!(
+            notes,
+            ["statement left out of the workload (INTO OUTFILE writes a file): SELECT 1 INTO OUTFILE 'one.tsv'"]
+        );
     }
 
     #[test]

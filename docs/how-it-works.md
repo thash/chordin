@@ -11,8 +11,10 @@ For a plain `MergeTree` table, chordin goes through three steps.
 1. It measures the current `ORDER BY`, and the table with no key (`ORDER BY tuple()`).
    The keyless table shows what every query reads when nothing is pruned.
 2. It tries every column the queries mention as a single-column key. Columns that cannot
-   be a key, such as `Nullable` or `Array` columns, are skipped. Expressions in the
-   current key, such as `toStartOfMonth(date)`, are tried as well.
+   be a key, such as `Array` columns, or `Nullable` columns in a table without
+   `allow_nullable_key`, are skipped. For an `ALIAS` column a query mentions, the columns
+   it is computed from are tried. Expressions in the current key, such as
+   `toStartOfMonth(date)`, are tried as well.
 3. It keeps the columns that made at least one query read 10% less than the keyless table
    does, and tries every ordering of two to `--depth` (default 3) of them.
 

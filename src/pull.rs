@@ -467,6 +467,12 @@ fn explain(stderr: &str) -> Option<&'static str> {
             "The user needs SELECT on the table and on system.query_log, and the REMOTE \
              privilege for reading the query log of every replica.",
         )
+    } else if stderr.contains("is not supported for conversion into Parquet") {
+        Some(
+            "The sample is written as a Parquet file, and Parquet cannot hold a column of \
+             this type (AggregateFunction columns, as in the target of a materialized \
+             view). chordin pull cannot take a sample of this table.",
+        )
     } else if stderr.contains(NOT_MERGE_TREE) {
         Some(
             "The table has to be in the MergeTree family, because the sample is taken by \

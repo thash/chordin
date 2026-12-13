@@ -442,12 +442,22 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             opts.columns.clone()
         } else {
             let queries = runner.bench.queries();
+            let mentioned = |name: &str| queries.iter().any(|q| sql::mentions(&q.sql, name));
+            // An ALIAS column cannot be in a key. A filter on it is a filter on the columns
+            // it is computed from, so those are candidates when a query names the alias.
+            let behind_an_alias = |name: &str| {
+                table.columns.iter().any(|alias| {
+                    alias.default_kind == "ALIAS"
+                        && mentioned(&alias.name)
+                        && sql::mentions(&alias.default_expression, name)
+                })
+            };
             let mut atoms: Vec<String> = table
                 .columns
                 .iter()
                 .filter(|c| {
                     c.can_be_key(table.allows_nullable_key())
-                        && queries.iter().any(|q| sql::mentions(&q.sql, &c.name))
+                        && (mentioned(&c.name) || behind_an_alias(&c.name))
                 })
                 // Quoted where the name needs it: `a-b` unquoted would sort by a minus b.
                 .map(|c| sql::display_ident(&c.name))

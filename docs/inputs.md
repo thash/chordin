@@ -70,10 +70,12 @@ WHERE tenant = 7 AND day >= '2024-06-01' GROUP BY kind;
 
 `-- weight: 20` makes the second query count twenty times in the ranking. Use it when one
 query runs far more often than another. The counts in `system.query_log` are a good source
-for the weights.
+for the weights. A weight is a number above 0 and up to 1,000,000,000. A line chordin does
+not read as one gets a note, and the query counts once.
 
 Statements that are not `SELECT` are left out with a note. So is a query that fails on the
-local table, for example because it reads a dictionary that is not there.
+local table, for example because it reads a dictionary that is not there, and a query with
+`INTO OUTFILE`, which cannot write its file once per ordering.
 
 ### The time zone
 
