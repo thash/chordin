@@ -478,7 +478,9 @@ pub fn copy_name(table: &Table) -> String {
 
 /// Statements that build the table again under another ORDER BY, next to the original.
 /// `CREATE TABLE ... AS` copies the columns; the engine clauses are written out, since an
-/// explicit ENGINE replaces all of them.
+/// explicit ENGINE replaces them. The PRIMARY KEY of the table is an exception: the copy
+/// would take it over and fail, because it is no prefix of the new ORDER BY. The statement
+/// then names the new key as the PRIMARY KEY, which is what the trial table had.
 pub fn copy_sql(table: &Table, key: &[String]) -> Vec<String> {
     let source = table_name(table);
     let target = copy_name(table);
@@ -488,6 +490,9 @@ pub fn copy_sql(table: &Table, key: &[String]) -> Vec<String> {
     );
     if !table.partition_key.is_empty() {
         engine.push_str(&format!(" PARTITION BY {}", table.partition_key));
+    }
+    if table.clauses.primary_key {
+        engine.push_str(&format!(" PRIMARY KEY {}", render_key(key)));
     }
     engine.push_str(&format!(" ORDER BY {}", render_key(key)));
     // system.tables prints index_granularity even when it is the default.
@@ -504,6 +509,52 @@ pub fn copy_sql(table: &Table, key: &[String]) -> Vec<String> {
         format!("CREATE TABLE {} AS {}\n{};", target, source, engine),
         format!("INSERT INTO {} SELECT * FROM {};", target, source),
     ]
+}
+
+/// What a person should know before running [`copy_sql`]: a paragraph for a SAMPLE BY the
+/// new key does not satisfy, and one for the parts of the table the copy does not get.
+pub fn copy_caveats(table: &Table, key: &[String]) -> Vec<String> {
+    let mut caveats = Vec::new();
+    let clauses = &table.clauses;
+    // The same expression, however it is spaced.
+    let compact = |expr: &str| -> String { expr.chars().filter(|c| !c.is_whitespace()).collect() };
+    let sample_by = compact(&clauses.sample_by);
+    if !sample_by.is_empty() && !key.iter().any(|k| compact(k) == sample_by) {
+        caveats.push(format!(
+            "The table has SAMPLE BY {}, which the copy takes over, and ClickHouse wants that expression in the key: add it at the end of the ORDER BY, or the CREATE TABLE fails.",
+            clauses.sample_by.trim()
+        ));
+    }
+    let mut lacks: Vec<String> = Vec::new();
+    if clauses.ttl {
+        lacks.push("the TTL".to_string());
+    }
+    match clauses.settings.as_slice() {
+        [] => {}
+        [one] => lacks.push(format!("the setting {}", one)),
+        names if names.len() <= 4 => lacks.push(format!("the settings {}", and_list(names))),
+        names => lacks.push(format!("{} settings", names.len())),
+    }
+    if !clauses.replicated.is_empty() {
+        lacks.push(format!("the replication ({})", clauses.replicated));
+    }
+    if !lacks.is_empty() {
+        caveats.push(format!(
+            "The copy is a table to time queries on: it leaves out {} of the table.",
+            and_list(&lacks)
+        ));
+    }
+    caveats
+}
+
+/// `a`, `a and b`, `a, b and c`.
+pub fn and_list<S: AsRef<str>>(items: &[S]) -> String {
+    let items: Vec<&str> = items.iter().map(|s| s.as_ref()).collect();
+    match items.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {}", first.join(", "), last),
+    }
 }
 
 /// `by_postcode1` for `(postcode1)`, `by_toyyyymm_date_town` for `(toYYYYMM(date), town)`.
@@ -594,6 +645,7 @@ pub(crate) mod tests {
                 sorting_key: vec!["a".to_string()],
                 settings: Vec::new(),
                 columns: Vec::new(),
+                clauses: Default::default(),
                 notes: Vec::new(),
             },
             queries: queries
@@ -665,6 +717,56 @@ pub(crate) mod tests {
         // Under the best ordering the query reads 10%, so there is no projection candidate.
         assert!(a.hints.is_empty());
         assert_eq!(a.with_projections, None);
+    }
+
+    #[test]
+    fn the_copy_deals_with_the_clauses_it_takes_over() {
+        let mut table = outcome(&["SELECT 1 FROM d.t"], &[(&["a"], &[1], 1)]).table;
+        let key = ["b".to_string(), "toDate(c)".to_string()];
+        assert!(copy_caveats(&table, &key).is_empty());
+        assert_eq!(
+            copy_sql(&table, &key)[0],
+            "CREATE TABLE d.t_chordin AS d.t\nENGINE = MergeTree ORDER BY (b, toDate(c));"
+        );
+
+        // A PRIMARY KEY clause would come along and not fit the new ORDER BY.
+        table.clauses.primary_key = true;
+        assert_eq!(
+            copy_sql(&table, &key)[0],
+            "CREATE TABLE d.t_chordin AS d.t\nENGINE = MergeTree PRIMARY KEY (b, toDate(c)) ORDER BY (b, toDate(c));"
+        );
+        assert!(copy_caveats(&table, &key).is_empty());
+
+        // SAMPLE BY comes along too, and the key has to have its expression.
+        table.clauses.sample_by = "cityHash64( a )".to_string();
+        let caveats = copy_caveats(&table, &key);
+        assert_eq!(caveats.len(), 1);
+        assert!(
+            caveats[0]
+                .starts_with("The table has SAMPLE BY cityHash64( a ), which the copy takes over"),
+            "{}",
+            caveats[0]
+        );
+        let with_it = ["b".to_string(), "cityHash64(a)".to_string()];
+        assert!(copy_caveats(&table, &with_it).is_empty());
+
+        // What the copy does not get.
+        table.clauses.sample_by.clear();
+        table.clauses.ttl = true;
+        assert_eq!(
+            copy_caveats(&table, &key),
+            ["The copy is a table to time queries on: it leaves out the TTL of the table."]
+        );
+        table.clauses.settings = vec![
+            "ttl_only_drop_parts".to_string(),
+            "storage_policy".to_string(),
+        ];
+        table.clauses.replicated = "ReplicatedMergeTree".to_string();
+        assert_eq!(
+            copy_caveats(&table, &key),
+            ["The copy is a table to time queries on: it leaves out the TTL, the settings ttl_only_drop_parts and storage_policy and the replication (ReplicatedMergeTree) of the table."]
+        );
+        assert_eq!(and_list(&["a", "b", "c"]), "a, b and c");
     }
 
     #[test]

@@ -68,6 +68,38 @@ struct TableRow {
     projections: u64,
 }
 
+/// Parts of the definition that the trial tables leave out and that matter to the copy the
+/// report says to build: `CREATE TABLE ... AS` with an ENGINE clause takes the columns, the
+/// skip indexes, the projections, PRIMARY KEY and SAMPLE BY over from the table, and leaves
+/// its TTL and its settings behind.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Clauses {
+    /// The table was created with a PRIMARY KEY clause.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub primary_key: bool,
+    /// The expression of SAMPLE BY, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sample_by: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ttl: bool,
+    /// Names of the table settings that are not carried over to the trial tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<String>,
+    /// The engine as the statement names it, when it is a Replicated one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub replicated: String,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+impl Clauses {
+    fn is_empty(&self) -> bool {
+        *self == Clauses::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub database: String,
@@ -82,6 +114,9 @@ pub struct Table {
     /// Table settings carried over to the trial tables, as `name = value`.
     pub settings: Vec<String>,
     pub columns: Vec<Column>,
+    /// See [`Clauses`].
+    #[serde(default, skip_serializing_if = "Clauses::is_empty")]
+    pub clauses: Clauses,
     /// Parts of the definition the trial tables do not reproduce.
     pub notes: Vec<String>,
 }
@@ -189,12 +224,23 @@ impl Table {
         let engine_args = engine_clause.map(|c| c.args).unwrap_or_default();
 
         let mut settings = Vec::new();
+        let mut clauses = Clauses::default();
         if let Some(at) = sql::find_table_clause(&row.engine_full, "SETTINGS") {
             for item in sql::split_top_level(&row.engine_full[at + "SETTINGS".len()..], b',') {
                 let setting = item.split('=').next().unwrap_or("").trim();
                 if CARRIED_SETTINGS.contains(&setting) {
                     settings.push(item);
+                } else if !setting.is_empty() {
+                    clauses.settings.push(setting.to_string());
                 }
+            }
+        }
+        clauses.primary_key = sql::find_keyword(&row.engine_full, "PRIMARY KEY").is_some();
+        clauses.sample_by = row.sampling_key.clone();
+        clauses.ttl = sql::find_table_clause(&row.engine_full, "TTL").is_some();
+        if let Some(written) = sql::find_engine(&statement) {
+            if written.name.starts_with("Replicated") {
+                clauses.replicated = written.name;
             }
         }
 
@@ -212,7 +258,7 @@ impl Table {
                 row.sampling_key
             ));
         }
-        if sql::find_table_clause(&row.engine_full, "TTL").is_some() {
+        if clauses.ttl {
             notes.push("TTL is not carried over to the trial tables".to_string());
         }
         if row.skip_indexes > 0 {
@@ -237,6 +283,7 @@ impl Table {
             sorting_key,
             settings,
             columns,
+            clauses,
             notes,
         })
     }
@@ -412,6 +459,7 @@ mod tests {
                 column("a", "UInt32", ""),
                 column("m", "UInt8", "MATERIALIZED"),
             ],
+            clauses: Clauses::default(),
             notes: Vec::new(),
         };
         assert_eq!(

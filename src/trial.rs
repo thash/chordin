@@ -500,6 +500,7 @@ mod tests {
                 column("tenant", ""),
                 column("day", "MATERIALIZED"),
             ],
+            clauses: Default::default(),
             notes: Vec::new(),
         };
         let file = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();

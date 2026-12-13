@@ -412,6 +412,52 @@ fn says_when_a_query_reads_the_table_more_than_once() {
 }
 
 #[test]
+fn the_rebuild_statement_runs_on_a_table_with_a_primary_key_clause() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("primary-key", bin);
+    // A table written with PRIMARY KEY and no ORDER BY, a TTL and a setting of its own.
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE DATABASE IF NOT EXISTS shop;\n\
+         CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\
+         ENGINE = MergeTree PRIMARY KEY (id, day) TTL day + INTERVAL 100 YEAR\n\
+         SETTINGS ttl_only_drop_parts = 1;\n",
+    );
+    let queries = fixture.write("queries.sql", QUERIES);
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    assert_eq!(outcome.current, ["id", "day"]);
+    assert!(outcome.table.clauses.primary_key);
+    assert!(outcome.table.clauses.ttl);
+    assert_eq!(outcome.table.clauses.settings, ["ttl_only_drop_parts"]);
+
+    let a = report::analyze(&outcome).unwrap();
+    assert_eq!(outcome.trials[a.best].key, ["tenant"]);
+    let rebuild = report::copy_sql(&outcome.table, &outcome.trials[a.best].key);
+    assert!(
+        rebuild[0].ends_with("ENGINE = MergeTree PRIMARY KEY (tenant) ORDER BY (tenant);"),
+        "{}",
+        rebuild[0]
+    );
+    // Without the PRIMARY KEY in the statement, ClickHouse refuses it: "Primary key must
+    // be a prefix of the sorting key".
+    fixture.check_statements(&schema, &rebuild);
+
+    let report = text::render(&outcome, 5, Style { color: false }).unwrap();
+    assert!(
+        report.contains(
+            "The copy is a table to time queries on: it leaves out the TTL and the setting\n  ttl_only_drop_parts of the table.\n"
+        ),
+        "{}",
+        report
+    );
+    // The record keeps what the statement and the sentence are made from.
+    let again = record::read(&record::write(&outcome).unwrap()).unwrap();
+    assert_eq!(again.table.clauses, outcome.table.clauses);
+}
+
+#[test]
 fn measures_a_query_that_brings_its_own_log_comment() {
     let Some(bin) = clickhouse() else { return };
     let fixture = Fixture::new("log-comment", bin);

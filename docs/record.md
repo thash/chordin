@@ -25,7 +25,7 @@ with the summary a newer chordin gives for the same trials.
 | `how_to_read` | What the fields mean, in sentences, for a reader that has only this file |
 | `run` | Versions, input paths, options, run time, and how the trials were measured |
 | `summary` | The conclusions; everything in it is derived from `trials` |
-| `table` | The table as chordin understood it: engine, keys, settings, columns |
+| `table` | The table as chordin understood it: engine, keys, settings, columns. `clauses`, when present, lists what the trial tables leave out and the suggested copy has to deal with: a `PRIMARY KEY` clause, `SAMPLE BY`, a `TTL`, other settings, a Replicated engine |
 | `queries` | The queries that were measured, with label, SQL and weight |
 | `trials` | Every ordering (candidate `ORDER BY`) tried, best first, one line each |
 | `projection_trial` | The table under the best ordering, built once more with the projections chordin considered. Absent when it considered none |

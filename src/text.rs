@@ -4,8 +4,8 @@
 use anyhow::Result;
 
 use crate::report::{
-    analyze, copy_name, copy_sql, factor, human_bytes, human_seconds, label_ranges, pct,
-    projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
+    analyze, copy_caveats, copy_name, copy_sql, factor, human_bytes, human_seconds, label_ranges,
+    pct, projection_sql, table_name, thousands, times_less, Analysis, NOTICEABLE,
 };
 use crate::run::Outcome;
 use crate::schema::render_key;
@@ -698,6 +698,13 @@ fn next(out: &mut String, outcome: &Outcome, a: &Analysis, style: Style) {
             "Build the table again under the best ordering, next to the one you have, and time your queries on both. chordin ranks by rows read, and run time does not always follow:",
         );
         sql_block(out, &copy_sql(&outcome.table, &best.key), style);
+        let caveats = copy_caveats(&outcome.table, &best.key);
+        for caveat in &caveats {
+            prose(out, caveat);
+        }
+        if !caveats.is_empty() && !a.hints.is_empty() {
+            out.push('\n');
+        }
         copy_name(&outcome.table)
     } else {
         table_name(&outcome.table)
