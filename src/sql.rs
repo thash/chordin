@@ -193,38 +193,107 @@ fn find_keywords_from(sql: &str, mask: &[bool], keyword: &str, from: usize) -> V
     found
 }
 
-/// Position of the clause `keyword` (`SETTINGS`, `TTL`) in the text `system.tables` has in
-/// `engine_full`, where a key column can have the same name: `ORDER BY settings SETTINGS
-/// index_granularity = 1024`, `ORDER BY ts TTL ttl + toIntervalDay(1)`. Such a word is a
-/// column when it comes right after `BY`, `KEY`, an operator or the clause keyword itself,
-/// and the clause otherwise. The last clause is returned.
-pub fn find_table_clause(engine_full: &str, keyword: &str) -> Option<usize> {
-    let mask = code_mask(engine_full);
+/// Position of the words `first second` where they are plain SQL and outside every
+/// bracket, with any white space between the two.
+pub fn find_keyword_pair(sql: &str, first: &str, second: &str) -> Option<usize> {
+    let mask = code_mask(sql);
+    let b = sql.as_bytes();
+    find_keywords_from(sql, &mask, first, 0)
+        .into_iter()
+        .find(|&at| keyword_at(b, &mask, skip_ws(b, at + first.len()), second))
+}
+
+/// True when `word` stands in `sql` as plain SQL outside every bracket: a `LIMIT` of the
+/// query itself, not one of a subquery.
+pub fn has_word_outside_brackets(sql: &str, word: &str) -> bool {
+    !find_keywords_from(sql, &code_mask(sql), word, 0).is_empty()
+}
+
+/// Words of a table's clauses that an operand follows.
+const BEFORE_OPERAND: [&str; 19] = [
+    "BY", "KEY", "WHERE", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "IS", "DIV", "MOD",
+    "SET", "TTL", "SETTINGS", "WHEN", "THEN", "ELSE",
+];
+
+/// Words that stand in front of their operand.
+const PREFIX: [&str; 3] = ["NOT", "INTERVAL", "DISTINCT"];
+
+/// Words that are an operator after `NOT`: `a NOT IN b`.
+const AFTER_NOT: [&str; 4] = ["IN", "LIKE", "ILIKE", "BETWEEN"];
+
+/// Position of the clause `keyword` (`SETTINGS`, `TTL`, `COMMENT`) among the clauses of a
+/// table: the text `system.tables` has in `engine_full`, or a CREATE TABLE statement from
+/// the end of its ENGINE clause on. A column can have the same name: `ORDER BY settings
+/// SETTINGS index_granularity = 1024`, `ORDER BY ts TTL ttl + toIntervalDay(1)`,
+/// `TTL d DELETE WHERE ttl > 0`. Read from the left, the word is a column where an
+/// expression wants its next operand (after `BY`, an operator, a comma, `WHERE`, the
+/// clause keyword itself), and the clause where an operand has just ended. The last
+/// clause is returned. `CASE ... END` is one operand with all it holds; a column called
+/// `case`, which ClickHouse prints without quotes, has no `END` after it.
+pub fn find_table_clause(clauses: &str, keyword: &str) -> Option<usize> {
+    let mask = code_mask(clauses);
+    let b = clauses.as_bytes();
     let mut clause = None;
-    // Where the word found before this one ended, when that word was the clause keyword.
-    let mut after_clause = None;
-    for at in find_keywords_from(engine_full, &mask, keyword, 0) {
-        let before = engine_full[..at].trim_end();
-        let word_start = before
-            .bytes()
-            .rposition(|c| !is_word_byte(c))
-            .map_or(0, |i| i + 1);
-        let word = &before[word_start..];
-        let is_column = match before.bytes().last() {
-            None => false,
-            Some(c) if is_word_byte(c) => {
-                word.eq_ignore_ascii_case("BY")
-                    || word.eq_ignore_ascii_case("KEY")
-                    || after_clause == Some(before.len())
+    let mut wants_operand = false;
+    let mut after_not = false;
+    let mut i = 0;
+    while i < b.len() {
+        if !mask[i] {
+            // A string or a quoted name is an operand. A comment changes nothing.
+            let comment = matches!(b[i], b'-' | b'/' | b'#');
+            while i < b.len() && !mask[i] {
+                i += 1;
             }
-            // An expression or a quoted name ends here: the clause follows it.
-            Some(b')' | b'`' | b'"' | b'\'') => false,
-            Some(_) => true,
-        };
-        after_clause = None;
-        if !is_column {
-            clause = Some(at);
-            after_clause = Some(at + keyword.len());
+            wants_operand &= comment;
+        } else if matches!(b[i], b'(' | b'[' | b'{') {
+            // Brackets with all they hold: an operand, or the arguments of one.
+            let mut depth = 0i32;
+            while i < b.len() {
+                if mask[i] {
+                    match b[i] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            wants_operand = false;
+        } else if is_word_byte(b[i]) {
+            let start = i;
+            while i < b.len() && mask[i] && is_word_byte(b[i]) {
+                i += 1;
+            }
+            let word = &clauses[start..i];
+            let one_of = |list: &[&str]| list.iter().any(|k| word.eq_ignore_ascii_case(k));
+            let was_after_not = std::mem::replace(&mut after_not, false);
+            if wants_operand && word.eq_ignore_ascii_case("CASE") {
+                // The expression up to its END, or a column of that name.
+                if let Some(end) = find_keywords_from(clauses, &mask, "END", i).first() {
+                    i = end + "END".len();
+                }
+                wants_operand = false;
+            } else if !word.eq_ignore_ascii_case(keyword) {
+                wants_operand = if wants_operand {
+                    one_of(&PREFIX) || (was_after_not && one_of(&AFTER_NOT))
+                } else {
+                    one_of(&BEFORE_OPERAND)
+                };
+                after_not = word.eq_ignore_ascii_case("NOT");
+            } else if wants_operand {
+                wants_operand = false;
+            } else {
+                clause = Some(start);
+                wants_operand = true;
+            }
+        } else {
+            if !b[i].is_ascii_whitespace() {
+                wants_operand = !matches!(b[i], b')' | b']' | b'}');
+            }
+            i += 1;
         }
     }
     clause
@@ -390,6 +459,16 @@ pub fn rewrite_engine(ddl: &str) -> Result<String> {
     ))
 }
 
+/// Whether a statement on one line is the output of a format that escapes its text
+/// (`clickhouse client -q "SHOW CREATE TABLE t"`): it has a backslash where plain SQL has
+/// none, outside every string and quoted name. A statement written on one line by hand
+/// can have `'\n'` in it, and stays as it is.
+pub fn is_escaped_output(text: &str) -> bool {
+    let mask = code_mask(text);
+    // Up to the first backslash nothing is escaped, so the mask is right up to there.
+    text.find('\\').is_some_and(|at| mask[at])
+}
+
 /// Text as it was before the TSV format escaped it: `\n` becomes a line break, `\'` a quote.
 pub fn unescape_tsv(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -435,14 +514,27 @@ pub fn without_on_cluster(ddl: &str) -> Option<String> {
     Some(format!("{}{}", ddl[..on].trim_end(), &ddl[end..]))
 }
 
+/// The first word of each clause a table can have after its ENGINE. ClickHouse prints
+/// them in one order and takes them in any.
+const TABLE_CLAUSES: [&str; 7] = [
+    "PARTITION",
+    "PRIMARY",
+    "ORDER",
+    "SAMPLE",
+    "TTL",
+    "SETTINGS",
+    "COMMENT",
+];
+
 /// The byte range of a clause of the table (`SETTINGS`, `TTL`) in a CREATE TABLE statement:
-/// from its keyword to the next clause of `until`, or to the end of the statement.
-fn table_clause_range(ddl: &str, keyword: &str, until: &[&str]) -> Option<(usize, usize)> {
+/// from its keyword to the next clause, or to the end of the statement.
+fn table_clause_range(ddl: &str, keyword: &str) -> Option<(usize, usize)> {
     let engine = find_engine(ddl)?;
     let rest = &ddl[engine.end..];
     let start = find_table_clause(rest, keyword)?;
-    let end = until
+    let end = TABLE_CLAUSES
         .iter()
+        .filter(|k| !k.eq_ignore_ascii_case(keyword))
         .filter_map(|k| find_table_clause(rest, k))
         .filter(|&at| at > start)
         .min()
@@ -450,11 +542,42 @@ fn table_clause_range(ddl: &str, keyword: &str, until: &[&str]) -> Option<(usize
     Some((engine.end + start, engine.end + end))
 }
 
+/// `text` without its comments. Strings and quoted names stay as they are.
+fn without_comments(text: &str) -> String {
+    let mask = code_mask(text);
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if mask[i] {
+            out.push(b[i]);
+            i += 1;
+        } else if matches!(b[i], b'-' | b'/' | b'#') {
+            while i < b.len() && !mask[i] {
+                i += 1;
+            }
+            out.push(b' ');
+        } else {
+            // A string or a quoted name, up to where plain SQL starts again.
+            while i < b.len() && !mask[i] {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
 /// The CREATE TABLE statement without the table settings called `names`. None when it has
 /// none of them.
 pub fn without_settings(ddl: &str, names: &[&str]) -> Option<String> {
-    let (start, end) = table_clause_range(ddl, "SETTINGS", &["COMMENT"])?;
-    let items = split_top_level(&ddl[start + "SETTINGS".len()..end], b',');
+    let (start, end) = table_clause_range(ddl, "SETTINGS")?;
+    // Without the comments between them: one in front of a name would hide the name, and
+    // one at the end of a line would take the next setting with it once they are joined.
+    let items: Vec<String> = split_top_level(&ddl[start + "SETTINGS".len()..end], b',')
+        .iter()
+        .map(|item| without_comments(item))
+        .collect();
     let kept: Vec<&String> = items
         .iter()
         .filter(|item| !names.contains(&item.split('=').next().unwrap_or("").trim()))
@@ -478,7 +601,7 @@ pub fn without_settings(ddl: &str, names: &[&str]) -> Option<String> {
 /// The CREATE TABLE statement without the TTL clause of the table. None when it has none.
 /// A TTL of a column is part of the column and stays.
 pub fn without_table_ttl(ddl: &str) -> Option<String> {
-    let (start, end) = table_clause_range(ddl, "TTL", &["SETTINGS", "COMMENT"])?;
+    let (start, end) = table_clause_range(ddl, "TTL")?;
     Some(
         format!("{}{}", &ddl[..start], &ddl[end..])
             .trim_end()
@@ -685,7 +808,7 @@ fn clause_end(sql: &str, mask: &[bool], start: usize) -> usize {
             && i > start
             && !is_word_byte(b[i - 1])
             && NEXT_CLAUSE.iter().any(|k| keyword_at(b, mask, i, k))
-            && !is_operand(sql, i)
+            && !is_operand(b, mask, i)
         {
             return i;
         }
@@ -696,14 +819,22 @@ fn clause_end(sql: &str, mask: &[bool], start: usize) -> usize {
 /// Whether the word at `at` is a value in an expression and not the start of a clause: a
 /// column called `format` or `limit`, as in `WHERE format = 'json' AND size > limit`. Such a
 /// word has an operator on one side of it.
-fn is_operand(sql: &str, at: usize) -> bool {
-    let b = sql.as_bytes();
+fn is_operand(b: &[u8], mask: &[bool], at: usize) -> bool {
     let mut end = at;
     while end < b.len() && is_word_byte(b[end]) {
         end += 1;
     }
-    let after = sql[end..].trim_start().bytes().next();
-    let before = sql[..at].trim_end().bytes().last();
+    // The nearest byte on either side that is no blank and not in a comment. A string or a
+    // quoted name counts, with its quote: a comment is the text that does not end in one.
+    let telling = |i: &usize| {
+        if mask[*i] {
+            !b[*i].is_ascii_whitespace()
+        } else {
+            matches!(b[*i], b'\'' | b'"' | b'`')
+        }
+    };
+    let after = (end..b.len()).find(telling).map(|i| b[i]);
+    let before = (0..at).rev().find(telling).map(|i| b[i]);
     // `LIMIT -5` is a clause, so a sign after the word says nothing.
     after.is_some_and(|c| b"=<>!,)".contains(&c))
         || before.is_some_and(|c| b"=<>!+-*/%,".contains(&c))
@@ -891,6 +1022,71 @@ mod tests {
             ),
             None
         );
+
+        // Clauses in another order than ClickHouse prints them: the next clause ends one.
+        assert_eq!(
+            without_table_ttl(
+                "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree TTL d + INTERVAL 1 DAY TO DISK 'cold' \
+                 ORDER BY (id, d) SETTINGS index_granularity = 1024"
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY (id, d) SETTINGS index_granularity = 1024")
+        );
+        assert_eq!(
+            without_table_ttl(
+                "CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id \
+                 TTL d + INTERVAL 1 DAY TO VOLUME 'cold' PARTITION BY toYYYYMM(d)"
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id UInt32, d Date) ENGINE = MergeTree ORDER BY id PARTITION BY toYYYYMM(d)")
+        );
+        assert_eq!(
+            without_settings(
+                "CREATE TABLE t (id UInt32) ENGINE = MergeTree SETTINGS storage_policy = 'p' ORDER BY id",
+                &["storage_policy"]
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id")
+        );
+        // Comments between the settings.
+        assert_eq!(
+            without_settings(
+                "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 1024, -- tiering\n  storage_policy = 'hot_cold'",
+                &["storage_policy"]
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 1024")
+        );
+        assert_eq!(
+            without_settings(
+                "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS /* tiering */ storage_policy = 'hot_cold', index_granularity = 1024 -- rows\n, ttl_only_drop_parts = 1",
+                &["storage_policy"]
+            )
+            .as_deref(),
+            Some("CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 1024, ttl_only_drop_parts = 1")
+        );
+        assert_eq!(without_comments("a = '--x' /* c */ -- d"), "a = '--x'");
+    }
+
+    #[test]
+    fn keyword_pairs_and_escaped_output() {
+        let pair = |sql: &str| find_keyword_pair(sql, "INTO", "OUTFILE").is_some();
+        assert!(pair("SELECT 1 INTO OUTFILE 'a.tsv'"));
+        assert!(pair("SELECT 1\nINTO   OUTFILE 'a.tsv'"));
+        assert!(!pair("SELECT 'INTO OUTFILE' AS words"));
+        assert!(!pair("INSERT INTO t SELECT 1"));
+
+        // What `clickhouse client -q "SHOW CREATE TABLE t"` prints.
+        assert!(is_escaped_output(
+            "CREATE TABLE d.t\\n(\\n    `a` String DEFAULT \\'x\\'\\n)\\nENGINE = MergeTree\\nORDER BY a"
+        ));
+        // A statement written on one line, with escapes in its strings.
+        assert!(!is_escaped_output(
+            "CREATE TABLE d.t (a String DEFAULT 'it\\'s', b String DEFAULT '\\n') ENGINE = MergeTree ORDER BY a"
+        ));
+        assert!(!is_escaped_output(
+            "CREATE TABLE d.t (a UInt8) ENGINE = MergeTree ORDER BY a"
+        ));
     }
 
     #[test]
@@ -916,6 +1112,41 @@ mod tests {
             Some("SETTINGS index_granularity = 1024")
         );
         assert_eq!(at("MergeTree ORDER BY settings", "SETTINGS"), None);
+        // A key that ends in a word or a bracket that is no operator.
+        for key in [
+            "key",
+            "by",
+            "(key, by)",
+            "tags['host']",
+            "set",
+            "`settings`",
+        ] {
+            let text = format!(
+                "MergeTree ORDER BY {} SETTINGS index_granularity = 512",
+                key
+            );
+            assert_eq!(
+                at(&text, "SETTINGS").as_deref(),
+                Some("SETTINGS index_granularity = 512"),
+                "{}",
+                text
+            );
+        }
+        assert_eq!(
+            at(
+                "MergeTree PRIMARY KEY key ORDER BY (key, id) TTL key + 1 SETTINGS a = 1",
+                "TTL"
+            )
+            .as_deref(),
+            Some("TTL key + 1 SETTINGS a = 1")
+        );
+        // A column with the name of the clause, inside the clause.
+        let moves = "MergeTree ORDER BY ts TTL ts + INTERVAL 30 DAY TO VOLUME 'cold', \
+                     ts + INTERVAL ttl SECOND DELETE WHERE ttl > 0 AND NOT ttl = 5";
+        assert_eq!(
+            at(moves, "TTL").as_deref(),
+            Some(&moves["MergeTree ORDER BY ts ".len()..])
+        );
         assert_eq!(
             at("MergeTree PRIMARY KEY ttl ORDER BY (ttl, id)", "TTL"),
             None
@@ -947,6 +1178,58 @@ mod tests {
             at("MergeTree ORDER BY `a b` TTL d + toIntervalDay(ttl)", "TTL").as_deref(),
             Some("TTL d + toIntervalDay(ttl)")
         );
+
+        // A column called `case`, which ClickHouse prints without quotes.
+        for text in [
+            "MergeTree ORDER BY case SETTINGS index_granularity = 1024",
+            "MergeTree ORDER BY ts SAMPLE BY case SETTINGS index_granularity = 1024",
+            "MergeTree ORDER BY ts TTL ts + toIntervalDay(1) WHERE case SETTINGS index_granularity = 1024",
+        ] {
+            assert_eq!(
+                at(text, "SETTINGS").as_deref(),
+                Some("SETTINGS index_granularity = 1024"),
+                "{}",
+                text
+            );
+        }
+        assert_eq!(
+            at(
+                "MergeTree ORDER BY case TTL ts + toIntervalDay(1) SETTINGS a = 1",
+                "TTL"
+            )
+            .as_deref(),
+            Some("TTL ts + toIntervalDay(1) SETTINGS a = 1")
+        );
+        // The expression, with a column called like the clause inside it.
+        let cases = "MergeTree ORDER BY ts TTL CASE WHEN ttl > 5 THEN ts + INTERVAL ttl DAY \
+                     ELSE ts + INTERVAL 2 DAY END TO DISK 'cold', \
+                     CASE ttl WHEN 1 THEN ts ELSE ts + INTERVAL 1 DAY END DELETE SETTINGS a = 1";
+        assert_eq!(
+            at(cases, "TTL").as_deref(),
+            Some(&cases["MergeTree ORDER BY ts ".len()..])
+        );
+        assert_eq!(at(cases, "SETTINGS").as_deref(), Some("SETTINGS a = 1"));
+        // Operators that are words.
+        for filter in [
+            "id DIV ttl > 3",
+            "id MOD ttl = 0",
+            "id NOT IN ttl",
+            "town NOT LIKE ttl",
+            "id NOT BETWEEN ttl AND 9",
+            "ttl IS NOT NULL",
+        ] {
+            let text = format!(
+                "MergeTree ORDER BY ts TTL ts + toIntervalDay(1) WHERE {} SETTINGS a = 1",
+                filter
+            );
+            assert_eq!(
+                at(&text, "TTL").as_deref(),
+                Some(&text["MergeTree ORDER BY ts ".len()..]),
+                "{}",
+                text
+            );
+            assert_eq!(at(&text, "SETTINGS").as_deref(), Some("SETTINGS a = 1"));
+        }
     }
 
     #[test]
@@ -1017,6 +1300,15 @@ mod tests {
         assert_eq!(
             filter_clause("SELECT 1 FROM t WHERE a = 1 LIMIT -5").as_deref(),
             Some("WHERE a = 1")
+        );
+        // A comment before the next clause is no operator, a string before it no comment.
+        assert_eq!(
+            filter_clause("SELECT 1 FROM t WHERE a = 1 /* why */ ORDER BY x").as_deref(),
+            Some("WHERE a = 1 /* why */")
+        );
+        assert_eq!(
+            filter_clause("SELECT 1 FROM t WHERE a = 'x' ORDER BY x").as_deref(),
+            Some("WHERE a = 'x'")
         );
         // A statement that only filters inside its subqueries: the first of those filters.
         let nested = "SELECT avg(c) FROM (\n  SELECT count() AS c FROM t\n  WHERE a > 10 AND y = 2007\n  GROUP BY b\n) q JOIN (SELECT b FROM t WHERE y = 2007 GROUP BY b) qq USING b";

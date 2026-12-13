@@ -644,6 +644,38 @@ fn drops_a_projection_clickhouse_does_not_use() {
 }
 
 #[test]
+fn says_when_the_key_sorts_descending() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("descending", bin);
+    let queries = fixture.write("queries.sql", QUERIES);
+    let note = |outcome: &Outcome| outcome.notes.iter().any(|n| n.contains("(DESC)"));
+
+    // ClickHouse prints this key as `tuple(tenant, day DESC)` in engine_full.
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64)\n\
+         ENGINE = MergeTree ORDER BY (tenant, day DESC) SETTINGS allow_experimental_reverse_key = 1;\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.depth = 1;
+    let outcome = try_orderings(&opts).unwrap();
+    assert_eq!(outcome.current, ["tenant", "day"]);
+    assert!(note(&outcome), "{:?}", outcome.notes);
+
+    // A column called `desc` at the end of the key is a column.
+    let schema = fixture.write(
+        "plain.sql",
+        "CREATE TABLE shop.events (id UInt64, tenant UInt32, day Date, kind LowCardinality(String), value Float64, `desc` UInt8)\n\
+         ENGINE = MergeTree ORDER BY (tenant, `desc`);\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.depth = 1;
+    let outcome = try_orderings(&opts).unwrap();
+    assert_eq!(outcome.current, ["tenant", "desc"]);
+    assert!(!note(&outcome), "{:?}", outcome.notes);
+}
+
+#[test]
 fn reads_times_as_utc_on_any_machine() {
     let Some(bin) = clickhouse() else { return };
     let fixture = Fixture::new("timezone", bin.clone());

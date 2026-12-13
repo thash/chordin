@@ -53,7 +53,7 @@ pub fn parse(text: &str) -> (Vec<Query>, Vec<String>) {
         }
         // The same file cannot be written once per ordering: the second run fails, and the
         // query would count as the whole table under every ordering but the first.
-        if sql::find_keyword(body, "INTO OUTFILE").is_some() {
+        if sql::find_keyword_pair(body, "INTO", "OUTFILE").is_some() {
             notes.push(format!(
                 "statement left out of the workload (INTO OUTFILE writes a file): {}",
                 first_line(body)
@@ -180,6 +180,10 @@ mod tests {
         let (queries, notes) =
             parse("SELECT 1 INTO OUTFILE 'one.tsv';\nSELECT 'INTO OUTFILE' AS words;\n");
         assert_eq!(queries.len(), 1);
+        // However the two words are spaced.
+        let (spaced, _) = parse("SELECT 1\nINTO  OUTFILE 'one.tsv';\nSELECT 2;\n");
+        assert_eq!(spaced.len(), 1);
+        assert_eq!(spaced[0].sql, "SELECT 2");
         assert_eq!(queries[0].label, "q1");
         assert_eq!(queries[0].sql, "SELECT 'INTO OUTFILE' AS words");
         assert_eq!(

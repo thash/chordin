@@ -142,6 +142,60 @@ fn written_key(
     sorting_key
 }
 
+/// A whole number as a table setting can have it: `8192`, `1000.` (how ClickHouse prints
+/// `1e3`), or with a size suffix, where `2k` is 2,000 and `1Mi` is 1,048,576.
+fn setting_number(text: &str) -> Option<u64> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let factor: u64 = match text[digits.len()..].to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1_000,
+        "m" => 1_000_000,
+        "g" => 1_000_000_000,
+        "t" => 1_000_000_000_000,
+        "ki" => 1 << 10,
+        "mi" => 1 << 20,
+        "gi" => 1 << 30,
+        "ti" => 1 << 40,
+        _ => return None,
+    };
+    let number: f64 = digits.parse().ok()?;
+    (number >= 0.0 && number.fract() == 0.0 && number < 1e15)
+        .then(|| (number as u64).saturating_mul(factor))
+}
+
+/// Whether the ORDER BY in `engine_full` sorts one of its expressions in descending order.
+/// ClickHouse prints such a key as `tuple(tenant, ts DESC)`, or as `ts DESC` when it is one
+/// expression. A column called `desc` stands where an operand does.
+fn sorts_descending(engine_full: &str) -> bool {
+    let Some(at) = sql::find_keyword_pair(engine_full, "ORDER", "BY") else {
+        return false;
+    };
+    // From `BY` on, so that a key column called `ttl` is read as the column it is.
+    let from_by = &engine_full[at + "ORDER".len()..].trim_start();
+    let end = ["TTL", "SETTINGS"]
+        .iter()
+        .filter_map(|clause| sql::find_table_clause(from_by, clause))
+        .chain(sql::find_keyword_pair(from_by, "SAMPLE", "BY"))
+        .min()
+        .unwrap_or(from_by.len());
+    let mut key = from_by["BY".len()..end].trim();
+    let in_tuple = key
+        .get(.."tuple".len())
+        .is_some_and(|word| word.eq_ignore_ascii_case("tuple"));
+    if in_tuple && key["tuple".len()..].trim_start().starts_with('(') {
+        key = key["tuple".len()..].trim_start();
+    }
+    sql::parse_key_list(key).iter().any(|expr| {
+        let Some((head, last)) = expr.trim_end().rsplit_once(char::is_whitespace) else {
+            return false;
+        };
+        last.eq_ignore_ascii_case("DESC")
+            && head.trim_end().ends_with(|c: char| {
+                c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '`' | '"')
+            })
+    })
+}
+
 const ON_CLUSTER: &str = "ON CLUSTER";
 const STORAGE: &str = "the storage policy";
 const TABLE_TTL: &str = "TTL";
@@ -149,7 +203,11 @@ const TABLE_TTL: &str = "TTL";
 /// The statement without the part clickhouse-local refused it for, and the name of that
 /// part. None when the error is about something else, or the part is not found.
 fn without_server_part(statement: &str, error: &str) -> Option<(String, &'static str)> {
-    if error.contains("CLUSTER_DOESNT_EXIST") || error.contains("Requested cluster") {
+    // `ON CLUSTER '{cluster}'` fails on the macro before the cluster is looked up.
+    if error.contains("CLUSTER_DOESNT_EXIST")
+        || error.contains("Requested cluster")
+        || error.contains("No macro")
+    {
         return Some((sql::without_on_cluster(statement)?, ON_CLUSTER));
     }
     if error.contains("UNKNOWN_POLICY") || error.contains("UNKNOWN_DISK") {
@@ -189,7 +247,7 @@ impl Table {
         let text = text.trim_start_matches('\u{feff}');
         // `clickhouse client -q "SHOW CREATE TABLE t" > schema.sql` writes the statement on
         // one line, with `\n` for each line break and `\'` for each quote.
-        let unescaped = text.contains("\\n") && !text.trim_end().contains('\n');
+        let unescaped = !text.trim_end().contains('\n') && sql::is_escaped_output(text);
         let text = if unescaped {
             sql::unescape_tsv(text)
         } else {
@@ -329,7 +387,7 @@ impl Table {
             &sql::parse_key_list(&row.primary_key),
         );
         let mut notes = Vec::new();
-        if sql::mentions(&row.engine_full.to_ascii_uppercase(), "DESC") {
+        if sorts_descending(&row.engine_full) {
             notes.push(
                 "the ORDER BY of the table sorts a column in descending order (DESC); the trial tables sort every key column in ascending order, the one for today's ordering too, so a query that reads the rows in that order is measured on another table"
                     .to_string(),
@@ -413,9 +471,15 @@ impl Table {
     fn setting(&self, wanted: &str) -> Option<u64> {
         self.settings.iter().find_map(|s| {
             let (name, value) = s.split_once('=')?;
-            (name.trim() == wanted)
-                .then(|| value.trim().parse::<u64>().ok())
-                .flatten()
+            if name.trim() != wanted {
+                return None;
+            }
+            // A switch can be written as a number or as a word.
+            match value.trim().trim_matches('\'') {
+                v if v.eq_ignore_ascii_case("true") => Some(1),
+                v if v.eq_ignore_ascii_case("false") => Some(0),
+                v => setting_number(v),
+            }
         })
     }
 
@@ -618,6 +682,70 @@ mod tests {
             "SETTINGS index_granularity = 585, index_granularity_bytes = 0, enable_vertical_merge_algorithm = 0"
         ));
         assert!(table.fixed_key_set());
+    }
+
+    #[test]
+    fn tells_a_descending_key_from_a_column_called_desc() {
+        assert!(sorts_descending(
+            "MergeTree ORDER BY (tenant, ts DESC) SETTINGS a = 1"
+        ));
+        assert!(sorts_descending(
+            "MergeTree PRIMARY KEY tenant ORDER BY (tenant, toDate(ts) DESC)"
+        ));
+        assert!(sorts_descending("MergeTree ORDER BY (desc DESC, id)"));
+        // The way engine_full has it.
+        assert!(sorts_descending(
+            "MergeTree ORDER BY tuple(tenant, ts DESC) SETTINGS allow_experimental_reverse_key = 1, index_granularity = 8192"
+        ));
+        assert!(sorts_descending(
+            "MergeTree PRIMARY KEY tenant ORDER BY tuple(toDate(ts) DESC, tenant) TTL ts + toIntervalDay(1)"
+        ));
+        assert!(sorts_descending(
+            "MergeTree ORDER BY ts DESC SETTINGS index_granularity = 8192"
+        ));
+        assert!(!sorts_descending(
+            "MergeTree ORDER BY tuple(tenant, desc) SETTINGS index_granularity = 8192"
+        ));
+        assert!(!sorts_descending("MergeTree ORDER BY tuple()"));
+        assert!(!sorts_descending(
+            "MergeTree ORDER BY (category, desc) SETTINGS a = 1"
+        ));
+        assert!(!sorts_descending(
+            "MergeTree ORDER BY desc TTL d + toIntervalDay(1)"
+        ));
+        assert!(!sorts_descending("MergeTree ORDER BY (a, b) SAMPLE BY b"));
+        assert!(!sorts_descending("Log"));
+    }
+
+    #[test]
+    fn reads_a_switch_written_as_a_word() {
+        let table = |settings: &str| Table {
+            database: "d".to_string(),
+            name: "t".to_string(),
+            engine: "MergeTree".to_string(),
+            engine_args: Vec::new(),
+            partition_key: String::new(),
+            sorting_key: Vec::new(),
+            settings: sql::split_top_level(settings, b','),
+            columns: Vec::new(),
+            clauses: Default::default(),
+            notes: Vec::new(),
+        };
+        assert!(table("index_granularity = 1024, allow_nullable_key = true").allows_nullable_key());
+        assert!(table("allow_nullable_key = 1").allows_nullable_key());
+        assert!(!table("allow_nullable_key = false").allows_nullable_key());
+        assert!(!table("index_granularity = 1024").allows_nullable_key());
+        assert_eq!(table("index_granularity = 1024").index_granularity(), 1024);
+        // The ways ClickHouse takes and prints a number.
+        assert_eq!(table("index_granularity = '2k'").index_granularity(), 2000);
+        assert_eq!(table("index_granularity = 1000.").index_granularity(), 1000);
+        assert_eq!(
+            table("index_granularity_bytes = '1Mi'").index_granularity_bytes(),
+            1 << 20
+        );
+        assert_eq!(setting_number("0"), Some(0));
+        assert_eq!(setting_number("2.5"), None);
+        assert_eq!(setting_number("many"), None);
     }
 
     #[test]

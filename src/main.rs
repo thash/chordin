@@ -234,17 +234,28 @@ fn check_record_path(path: &Path) -> Result<()> {
             bail!("--record: there is no directory {}", parent.display());
         }
     }
+    // A link to a file that is not there yet: the file the run will write is at the end
+    // of the links.
+    let mut target = path.to_path_buf();
+    for _ in 0..32 {
+        match std::fs::read_link(&target) {
+            Ok(link) if !target.exists() => {
+                target = target.parent().unwrap_or(Path::new("")).join(link);
+            }
+            _ => break,
+        }
+    }
     // Opening the file for writing says whether the run can write it. A file that is there
     // keeps its content until the run is over, and one that is not is not left behind.
-    let opened = if path.exists() {
-        std::fs::OpenOptions::new().append(true).open(path)
+    let opened = if target.exists() {
+        std::fs::OpenOptions::new().append(true).open(&target)
     } else {
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path)
+            .open(&target)
             .inspect(|_| {
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&target);
             })
     };
     opened
