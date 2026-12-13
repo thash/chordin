@@ -87,13 +87,13 @@ GRANT REMOTE ON *.* TO chordin_ro;  -- to read the query log of every replica
 | `pull.sql` | The script that ran on the server |
 
 They go to `--out DIR`, or to a directory named after the table. The directory has to be
-new or empty: pull overwrites nothing. A pull that fails removes what it wrote.
+new or empty: pull overwrites nothing. When the client fails, pull removes what it wrote.
 
 ## What it runs
 
-chordin writes one script and gives it to `clickhouse client --queries-file`. Each
-statement ends in `INTO OUTFILE`, so the client writes the result to a file on your
-machine. This is `pull.sql` from the run above:
+chordin writes one script and gives it to `clickhouse client --queries-file`. After a
+check of the engine, each statement ends in `INTO OUTFILE`, so the client writes the
+result to a file on your machine. This is `pull.sql` from the run above:
 
 ```sql
 -- Stops here for a view or a Distributed table: the sample is taken by part.
@@ -147,8 +147,8 @@ INTO OUTFILE '/work/default.uk_prices_3/sample.parquet' FORMAT Parquet;
 `_part` and `_part_offset` say where a row is stored: in which part, and at which position
 in it. Their hash is spread evenly, so `% N = 0` takes one row in N from every part and
 every range of the key, whatever the columns hold. N comes from the row count in the same
-statement: 30,033,202 rows and `--sample-rows 5000000` give N = 6 and 5,006,016 rows. A
-table with fewer rows than `--sample-rows` is taken whole.
+statement: 30,033,202 rows and `--sample-rows 5000000` give N = 6 and 5,006,016 rows. N is
+rounded down, so a table with fewer than twice `--sample-rows` rows is taken whole.
 
 No index covers the position of a row, so the server reads the whole table to pick them.
 This is what the statement cost on a ClickHouse Cloud service, from `system.query_log`:
@@ -228,7 +228,7 @@ its notes.
 | `--sample-rows N` | 5000000 | Rows to aim for in the sample |
 | `--max-queries N` | 50 | Query shapes to take, the most frequent first |
 | `--min-runs N` | 1 | Leave out the shapes that ran fewer than N times |
-| `--clickhouse PATH` | `clickhouse` | The binary to run as `clickhouse client` |
+| `--clickhouse-path PATH` | `clickhouse` | The binary to run as `clickhouse client` |
 
 ## Limits
 

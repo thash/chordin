@@ -431,7 +431,7 @@ fn run_client(opts: &PullOptions, script: &Path) -> Result<()> {
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().with_context(|| {
         format!(
-            "could not run `{} client`; install ClickHouse or pass --clickhouse <path>",
+            "could not run `{} client`; install ClickHouse or pass --clickhouse-path <path>",
             opts.clickhouse.display()
         )
     })?;

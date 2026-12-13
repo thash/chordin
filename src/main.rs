@@ -116,13 +116,8 @@ struct PullArgs {
     color: Color,
 
     /// The clickhouse binary to run as `clickhouse client`
-    #[arg(
-        long,
-        env = "CHORDIN_CLICKHOUSE",
-        default_value = "clickhouse",
-        value_name = "PATH"
-    )]
-    clickhouse: PathBuf,
+    #[arg(long, default_value = "clickhouse", value_name = "PATH")]
+    clickhouse_path: PathBuf,
 
     /// Connection options for `clickhouse client`, such as --host, --secure, --login or
     /// --connection. Without any, the client connects to localhost
@@ -200,13 +195,8 @@ struct TryArgs {
     keep: bool,
 
     /// The clickhouse binary to run as `clickhouse local`
-    #[arg(
-        long,
-        env = "CHORDIN_CLICKHOUSE",
-        default_value = "clickhouse",
-        value_name = "PATH"
-    )]
-    clickhouse: PathBuf,
+    #[arg(long, default_value = "clickhouse", value_name = "PATH")]
+    clickhouse_path: PathBuf,
 
     /// No progress on stderr (a terminal gets one line that is redrawn, anything else
     /// a line per trial)
@@ -255,7 +245,7 @@ fn pull_command(args: PullArgs) -> Result<()> {
         sample_rows: args.sample_rows,
         max_queries: args.max_queries,
         min_runs: args.min_runs,
-        clickhouse: args.clickhouse,
+        clickhouse: args.clickhouse_path,
         client_args: args.client,
     };
     let pulled = pull::pull(&opts)?;
@@ -299,7 +289,7 @@ fn try_command(args: TryArgs) -> Result<()> {
         table_rows: args.table_rows,
         work_dir: args.work_dir,
         keep: args.keep,
-        clickhouse: args.clickhouse,
+        clickhouse: args.clickhouse_path,
         quiet: args.quiet,
     };
     let outcome = try_orderings(&opts)?;

@@ -65,7 +65,7 @@ impl Local {
     pub fn version(&self) -> Result<String> {
         let out = self.command().arg("--version").output().with_context(|| {
             format!(
-                "could not run `{} local`; install ClickHouse or pass --clickhouse <path>",
+                "could not run `{} local`; install ClickHouse or pass --clickhouse-path <path>",
                 self.bin.display()
             )
         })?;

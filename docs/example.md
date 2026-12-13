@@ -85,8 +85,8 @@ best one does not, so it goes from 0.05% of the table to 63%.
 
 `ranking` lists the ten best orderings, then the current one and the table with no key.
 The columns on the right are the share each query reads under that ordering. Rows 2 to 7
-start with `date` and read almost the same on average as row 1, but q1 reads the whole
-table under them.
+start with `date` and read almost the same on average as row 1, but q1 reads 99% or 100%
+of the table under them.
 
 `next` has the statements to build the table again. Because q6 gets worse, it also
 proposes a projection sorted by `postcode1`. chordin built the table with that projection

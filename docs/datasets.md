@@ -67,7 +67,7 @@ of three or five runs that alternate between the two tables.
 | Stack Overflow posts | 66% to 48% | 301 ms | 320 ms |
 | hits | 66% to 47% | 74.3 s | 62.6 s |
 
-In three of the five runs the total moved by 6% or less, in either direction. The queries
+In three of the five runs the total moved by less than 7%, in either direction. The queries
 that read fewer rows got faster: the seven of OnTime went from 2.4 s to 0.5 s. The total
 stayed where it was because the queries that read the same rows under both orderings take
 most of the time, and their time moves with the order of the rows. The eleven such queries
@@ -97,9 +97,10 @@ chordin left them out with a note.
 
 The table has 109 columns and a six-column key that starts with `Year`, which many of the
 queries filter by. chordin found `(Year, DepDel15, DepDelay)`. Of the 19 queries, seven
-read less, seven read the whole table under every ordering, and one gets worse (81% to
-100%). The full table is 12.5% larger under that ordering and the queries take about as
-long in total, so keeping the current key is a reasonable reading of this report.
+read less, eleven read the same (seven of them the whole table under every ordering), and
+one gets worse (81% to 100%). The full table is 12.5% larger under that ordering and the
+queries take about as long in total, so keeping the current key is a reasonable reading of
+this report.
 
 ### Stack Overflow posts
 

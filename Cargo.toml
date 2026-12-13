@@ -2,6 +2,7 @@
 name = "chordin"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
 description = "Brute-force ORDER BY candidates for a ClickHouse table against a real workload, locally"
 license = "Apache-2.0"
 repository = "https://github.com/thash/chordin"
@@ -9,7 +10,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

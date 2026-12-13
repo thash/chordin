@@ -11,16 +11,14 @@ use chordin::run::{try_orderings, TryOptions};
 use chordin::workload;
 
 fn clickhouse() -> Option<PathBuf> {
-    let bin = PathBuf::from(
-        std::env::var("CHORDIN_CLICKHOUSE").unwrap_or_else(|_| "clickhouse".to_string()),
-    );
+    let bin = PathBuf::from("clickhouse");
     let runs = Command::new(&bin)
         .args(["local", "--version"])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
     if !runs {
-        eprintln!("skipped: no clickhouse binary (set CHORDIN_CLICKHOUSE)");
+        eprintln!("skipped: no clickhouse binary on PATH");
     }
     runs.then_some(bin)
 }
@@ -295,7 +293,7 @@ fn the_command_passes_the_client_options_on() {
         .arg("t")
         .arg("--out")
         .arg(&out)
-        .arg("--clickhouse")
+        .arg("--clickhouse-path")
         .arg(&bin)
         .args(["--color", "never", "--", "--port"])
         .arg(server.port.to_string())
@@ -321,7 +319,7 @@ fn the_command_passes_the_client_options_on() {
         .arg("t")
         .arg("--out")
         .arg(server.dir.join("unreachable"))
-        .arg("--clickhouse")
+        .arg("--clickhouse-path")
         .arg(&bin)
         .args(["--", "--port", "1"])
         .output()

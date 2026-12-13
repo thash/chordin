@@ -9,16 +9,14 @@ use chordin::text::Style;
 use chordin::{record, report, text};
 
 fn clickhouse() -> Option<PathBuf> {
-    let bin = PathBuf::from(
-        std::env::var("CHORDIN_CLICKHOUSE").unwrap_or_else(|_| "clickhouse".to_string()),
-    );
+    let bin = PathBuf::from("clickhouse");
     let runs = Command::new(&bin)
         .args(["local", "--version"])
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false);
     if !runs {
-        eprintln!("skipped: no clickhouse binary (set CHORDIN_CLICKHOUSE)");
+        eprintln!("skipped: no clickhouse binary on PATH");
     }
     runs.then_some(bin)
 }
@@ -552,7 +550,7 @@ fn reads_times_as_utc_on_any_machine() {
             .arg(&ticks)
             .arg("--queries")
             .arg(&queries)
-            .arg("--clickhouse")
+            .arg("--clickhouse-path")
             .arg(&bin)
             .arg("--work-dir")
             .arg(fixture.dir.join(format!("work-{}", zone.replace('/', "-"))))

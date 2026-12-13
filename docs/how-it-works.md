@@ -21,10 +21,11 @@ own list, which can contain expressions.
 
 Six columns give 150 orderings in step 3, twenty give 7,220. When step 3 has more
 orderings than `--max-trials` (default 400), chordin does not try them all. It splits the
-budget evenly over the lengths, and for each length it takes the best orderings that are
-one column shorter and extends each of them by every other column. A key prunes by its
-leading columns first, so a good three-column key nearly always starts with a good
-two-column key. A note in the report says how many orderings of each length were extended.
+budget evenly over the lengths, a length passing on what it does not use, and for each
+length it takes the best orderings that are one column shorter and extends each of them by
+every other column. A key prunes by its leading columns first, so a good three-column key
+nearly always starts with a good two-column key. A note in the report says how many
+orderings of each length were extended.
 
 For every engine other than plain `MergeTree`, the `ORDER BY` also decides which rows are
 the same row: `ReplacingMergeTree` drops duplicates by it and `SummingMergeTree` adds rows
