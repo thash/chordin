@@ -411,6 +411,44 @@ fn says_when_a_query_reads_the_table_more_than_once() {
     assert_eq!(no_key.queries[0].read_rows, 600_000);
 }
 
+#[test]
+fn measures_a_query_that_brings_its_own_log_comment() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("log-comment", bin);
+    let schema = fixture.write("schema.sql", PLAIN_SCHEMA);
+    // Dashboards and dbt label their queries this way. q3 does not parse, and q4 fails.
+    let queries = fixture.write(
+        "queries.sql",
+        "SELECT count() FROM shop.events WHERE tenant = 42 SETTINGS log_comment = 'panel-12';\n\
+         SELECT count() FROM shop.events WHERE tenant = 7;\n\
+         SELECT count( FROM shop.events;\n\
+         SELECT count() FROM shop.nowhere SETTINGS log_comment = 'panel-13';\n",
+    );
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    // The two queries that fail under today's ordering leave the workload.
+    assert_eq!(outcome.queries.len(), 2, "{:?}", outcome.notes);
+    assert!(outcome.queries[0].sql.contains("panel-12"));
+    let by_tenant = outcome.trials.iter().find(|t| t.key == ["tenant"]).unwrap();
+    let no_key = outcome.trials.iter().find(|t| t.key.is_empty()).unwrap();
+    for trial in [by_tenant, no_key] {
+        assert!(trial.queries.iter().all(|q| q.error.is_none()));
+    }
+    // Both read one granule of the table sorted by tenant, and all of it without a key.
+    assert_eq!(by_tenant.queries[0].read_rows, 8192);
+    assert_eq!(by_tenant.queries[1].read_rows, 8192);
+    assert_eq!(no_key.queries[0].read_rows, 300_000);
+    let left_out: Vec<&String> = outcome
+        .notes
+        .iter()
+        .filter(|n| n.contains("left out of the workload"))
+        .collect();
+    assert_eq!(left_out.len(), 2, "{:?}", outcome.notes);
+    assert!(left_out[0].contains("did not run"), "{}", left_out[0]);
+    assert!(left_out[1].contains("nowhere"), "{}", left_out[1]);
+}
+
 /// Two queries by tenant and one lookup by id. The best ordering starts with `tenant` and
 /// leaves the lookup reading the whole table: a projection candidate.
 const LOOKUP_QUERIES: &str = "\

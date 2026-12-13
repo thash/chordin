@@ -319,6 +319,7 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
     let mut bench = Bench::new(
         &local, &table, &opts.data, queries, opts.runs, work, opts.keep,
     )?;
+    notes.extend(bench.data_notes().iter().cloned());
     let mut granule_rows = table.index_granularity();
     if let Some(table_rows) = opts.table_rows {
         let (sample_rows, scaled) = bench.sample_of(table_rows)?;

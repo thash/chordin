@@ -60,7 +60,8 @@ pub struct Trial {
 
 #[derive(Deserialize)]
 struct LogRow {
-    label: String,
+    /// The text of a SET statement, empty for any other statement.
+    set: String,
     ok: u8,
     read_rows: u64,
     read_bytes: u64,
@@ -98,6 +99,53 @@ fn insert_block_bytes(memory_limit: u64) -> u64 {
 /// The block size when clickhouse-local does not say how much memory it may use.
 const INSERT_BLOCK_BYTES: u64 = 1 << 30;
 
+/// Reads a `SET log_comment = 'chordin:N'` statement of the workload script: `Some(Some(N))`
+/// for the SET in front of query N, `Some(None)` for the one after the last query, `None`
+/// for any other SET.
+fn label_set(statement: &str) -> Option<Option<usize>> {
+    let value = statement
+        .trim()
+        .strip_prefix("SET log_comment = '")?
+        .trim_end_matches(';')
+        .strip_suffix('\'')?;
+    if value.is_empty() {
+        return Some(None);
+    }
+    Some(value.strip_prefix("chordin:")?.parse().ok())
+}
+
+/// Says which columns of the table the data file does not have. The INSERT fills such a
+/// column with its default in every row, and a filter on it then reads nothing or everything.
+fn column_notes(table: &Table, in_file: &[String]) -> Vec<String> {
+    let missing: Vec<&str> = table
+        .columns
+        .iter()
+        .filter(|c| c.is_stored_input() && !in_file.contains(&c.name))
+        .map(|c| c.name.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let unknown: Vec<&str> = in_file
+        .iter()
+        .filter(|name| !table.columns.iter().any(|c| &c.name == *name))
+        .map(String::as_str)
+        .collect();
+    let one = missing.len() == 1;
+    let mut note = format!(
+        "the data file has no column {}: every row of the trial tables has the default value there, so a query that filters on {} is not measured",
+        missing.join(", "),
+        if one { "it" } else { "them" },
+    );
+    if !unknown.is_empty() {
+        note.push_str(&format!(
+            "; the file has {}, which the table does not have (column names match by their exact spelling)",
+            unknown.join(", ")
+        ));
+    }
+    vec![note]
+}
+
 pub struct Bench<'a> {
     local: &'a Local,
     table: &'a Table,
@@ -112,6 +160,8 @@ pub struct Bench<'a> {
     granule_rows: Option<u64>,
     /// See [`insert_block_bytes`].
     block_bytes: u64,
+    /// What the data file and the table do not have in common, in words.
+    data_notes: Vec<String>,
 }
 
 impl<'a> Bench<'a> {
@@ -173,10 +223,12 @@ impl<'a> Bench<'a> {
                 in_file.join(", ")
             );
         }
+        let data_notes = column_notes(table, &in_file);
         Ok(Bench {
             local,
             table,
             data,
+            data_notes,
             insert_columns,
             queries,
             runs: runs.max(1),
@@ -211,6 +263,11 @@ impl<'a> Bench<'a> {
 
     pub fn queries(&self) -> &[Query] {
         &self.queries
+    }
+
+    /// Notes on columns the table and the data file do not share.
+    pub fn data_notes(&self) -> &[String] {
+        &self.data_notes
     }
 
     /// Drops the queries whose flag is false; later trials do not run them.
@@ -309,8 +366,11 @@ impl<'a> Bench<'a> {
                 .with_context(could_not_build)?;
         }
 
-        // Each query runs under its own log_comment, which is how its row in the query log
-        // is found again. The query text itself is not touched.
+        // A `SET log_comment` goes in front of each query, and the query log is read back in
+        // the order the statements ran: the rows after such a SET belong to that query. The
+        // query's own log_comment is not looked at, because a query can come with one of its
+        // own (`SETTINGS log_comment = '...'`, as dashboards write it). The query text
+        // itself is not touched.
         // Two settings keep the rows read the same on every run. On several threads a query
         // with LIMIT stops at a different point each time (seen on 26.11: 2.4M to 2.8M rows
         // for the same query and table), on one thread it always stops at the same row.
@@ -333,11 +393,12 @@ impl<'a> Bench<'a> {
         self.local.run(dir, &workload, Mode::Lenient)?;
 
         let read_back = format!(
-            "SELECT log_comment AS label, type = 'QueryFinish' AS ok, read_rows, read_bytes, \
-             ProfileEvents['SelectedMarks'] AS marks, query_duration_ms AS duration_ms, exception \
+            "SELECT if(query_kind = 'Set', query, '') AS set, type = 'QueryFinish' AS ok, \
+             read_rows, read_bytes, ProfileEvents['SelectedMarks'] AS marks, \
+             query_duration_ms AS duration_ms, exception \
              FROM system.query_log \
-             WHERE type != 'QueryStart' AND startsWith(log_comment, 'chordin:') AND query_kind != 'Set' \
-             ORDER BY event_time_microseconds \
+             WHERE type != 'QueryStart' \
+             ORDER BY query_start_time_microseconds, event_time_microseconds \
              FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0;\n\
              SELECT sum(rows) AS rows, sum(bytes_on_disk) AS bytes_on_disk, count() AS parts \
              FROM system.parts WHERE active AND database = {db} AND table = {table} \
@@ -349,18 +410,21 @@ impl<'a> Bench<'a> {
 
         let mut metrics: Vec<Option<QueryMetric>> = vec![None; self.queries.len()];
         let mut parts: Option<PartsRow> = None;
+        // The query the rows now belong to: None before the first query and after the last.
+        let mut current: Option<usize> = None;
         for line in out.lines().filter(|l| !l.trim().is_empty()) {
             if line.contains("\"bytes_on_disk\"") {
                 parts = Some(serde_json::from_str(line).context("unexpected system.parts output")?);
                 continue;
             }
             let row: LogRow = serde_json::from_str(line).context("unexpected query_log output")?;
-            let index = row
-                .label
-                .strip_prefix("chordin:")
-                .and_then(|n| n.parse::<usize>().ok())
-                .filter(|n| *n < metrics.len());
-            let Some(index) = index else { continue };
+            if !row.set.is_empty() {
+                if let Some(label) = label_set(&row.set) {
+                    current = label.filter(|n| *n < metrics.len());
+                }
+                continue;
+            }
+            let Some(index) = current else { continue };
             let slot = metrics[index].get_or_insert(QueryMetric {
                 read_rows: 0,
                 read_bytes: 0,
@@ -407,5 +471,53 @@ impl<'a> Bench<'a> {
             parts: parts.parts,
             seconds: 0.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_columns_the_data_file_lacks() {
+        let column = |name: &str, kind: &str| crate::schema::Column {
+            name: name.to_string(),
+            type_name: "UInt32".to_string(),
+            default_kind: kind.to_string(),
+            default_expression: String::new(),
+            compression_codec: String::new(),
+        };
+        let table = Table {
+            database: "d".to_string(),
+            name: "t".to_string(),
+            engine: "MergeTree".to_string(),
+            engine_args: Vec::new(),
+            partition_key: String::new(),
+            sorting_key: Vec::new(),
+            settings: Vec::new(),
+            columns: vec![
+                column("id", ""),
+                column("tenant", ""),
+                column("day", "MATERIALIZED"),
+            ],
+            notes: Vec::new(),
+        };
+        let file = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(column_notes(&table, &file(&["id", "tenant"])).is_empty());
+        // A column the file has and the table does not is no trouble on its own.
+        assert!(column_notes(&table, &file(&["id", "tenant", "extra"])).is_empty());
+        assert_eq!(
+            column_notes(&table, &file(&["id", "Tenant"])),
+            ["the data file has no column tenant: every row of the trial tables has the default value there, so a query that filters on it is not measured; the file has Tenant, which the table does not have (column names match by their exact spelling)"]
+        );
+    }
+
+    #[test]
+    fn reads_the_sets_of_the_workload_script() {
+        assert_eq!(label_set("SET log_comment = 'chordin:12';"), Some(Some(12)));
+        assert_eq!(label_set("SET log_comment = 'chordin:0'"), Some(Some(0)));
+        assert_eq!(label_set("SET log_comment = '';"), Some(None));
+        assert_eq!(label_set("SET max_threads = 1;"), None);
+        assert_eq!(label_set("SET log_comment = 'chordin:x';"), Some(None));
     }
 }
