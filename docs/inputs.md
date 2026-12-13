@@ -1,6 +1,8 @@
 # Preparing the inputs
 
 chordin needs three files: the table definition, a sample of the rows and the queries.
+[`chordin pull`](pull.md) writes all three from a running server. This page is about
+preparing them by hand.
 
 ## The table definition
 
@@ -66,6 +68,23 @@ for the weights.
 
 Statements that are not `SELECT` are left out with a note. So is a query that fails on the
 local table, for example because it reads a dictionary that is not there.
+
+### The time zone
+
+A time without a zone means the time in the zone of the server that runs the query:
+
+```sql
+SELECT count() FROM db.events WHERE at >= '2023-02-28 23:00:00';
+```
+
+On a server in UTC this is the last hour of February. Read in Tokyo's zone, the same text
+is a moment nine hours earlier, and the query reads ten hours. On a sample of a table of
+sensor readings that ends soon after that hour, it read 122 rows as UTC and 1,310 as Tokyo
+time.
+
+chordin runs the trial in UTC on every machine, because ClickHouse Cloud runs in UTC. For
+a server in another zone, such a query can read other rows in the trial than on the
+server. `chordin pull` says so when it meets one.
 
 ## The search space
 

@@ -506,3 +506,69 @@ fn drops_a_projection_clickhouse_does_not_use() {
     }
     assert!(!report.contains("separate trials"), "{}", report);
 }
+
+#[test]
+fn reads_times_as_utc_on_any_machine() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("timezone", bin.clone());
+    // One row per minute for ten days, the last one at 2024-01-10 23:59 UTC.
+    let ticks = fixture.dir.join("ticks.parquet");
+    let out = Command::new(&bin)
+        .arg("local")
+        .arg("--path")
+        .arg(fixture.dir.join("generate-ticks"))
+        .arg("--query")
+        .arg(format!(
+            "INSERT INTO FUNCTION file('{}', 'Parquet') \
+             SELECT number AS id, toDateTime('2024-01-01 00:00:00', 'UTC') + number * 60 AS at \
+             FROM numbers(14400)",
+            ticks.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let schema = fixture.write(
+        "ticks.sql",
+        "CREATE TABLE shop.ticks (id UInt64, at DateTime) ENGINE = MergeTree ORDER BY at \
+         SETTINGS index_granularity = 60;\n",
+    );
+    // The last three hours of the ten days, when the text is read as UTC. Read as Tokyo
+    // time it would mean nine hours earlier, and the query would read twelve hours.
+    let queries = fixture.write(
+        "ticks-queries.sql",
+        "SELECT sum(id) FROM shop.ticks WHERE at >= '2024-01-10 21:00:00';\n",
+    );
+    let share_on_a_machine_in = |zone: &str| {
+        let run = Command::new(env!("CARGO_BIN_EXE_chordin"))
+            .env("TZ", zone)
+            .arg("try")
+            .arg("--schema")
+            .arg(&schema)
+            .arg("--data")
+            .arg(&ticks)
+            .arg("--queries")
+            .arg(&queries)
+            .arg("--clickhouse")
+            .arg(&bin)
+            .arg("--work-dir")
+            .arg(fixture.dir.join(format!("work-{}", zone.replace('/', "-"))))
+            .args(["--json", "--quiet"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let record: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        record["summary"]["current"]["read_share"].as_f64().unwrap()
+    };
+    let utc = share_on_a_machine_in("UTC");
+    let tokyo = share_on_a_machine_in("Asia/Tokyo");
+    assert!(utc < 0.02, "the query reads {}", utc);
+    assert_eq!(utc, tokyo);
+}

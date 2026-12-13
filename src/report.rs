@@ -221,7 +221,7 @@ pub fn thousands(n: u64) -> String {
 
 /// What a query is called in the tables: its WHERE clause, the WHERE clause of its first
 /// subquery when it has none of its own, or else its beginning.
-fn query_label(sql: &str) -> String {
+pub(crate) fn query_label(sql: &str) -> String {
     const LONGEST: usize = 200;
     let label = sql::filter_clause(sql)
         .or_else(|| sql::subquery_filter_clause(sql).map(|inner| format!("(… {})", inner)))

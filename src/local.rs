@@ -54,6 +54,11 @@ impl Local {
         if !name.ends_with("-local") {
             cmd.arg("local");
         }
+        // A time written without a zone, such as '2026-01-02 03:00:00', is read in the zone
+        // of the process. UTC is the zone ClickHouse Cloud runs in, and a run does not change
+        // with the zone of the machine. clickhouse-local takes its zone from the environment,
+        // not from its config file.
+        cmd.env("TZ", "UTC");
         cmd
     }
 

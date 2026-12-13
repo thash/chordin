@@ -123,7 +123,7 @@ pub fn try_orderings(opts: &TryOptions) -> Result<Outcome> {
 /// Everything chordin writes, and everything it deletes, is inside it. Creating it fails
 /// when the name is taken, by a link as much as by a directory, so a run never works in a
 /// place somebody else prepared and never touches files that were there before.
-fn fresh_dir(parent: &Path) -> Result<PathBuf> {
+pub(crate) fn fresh_dir(parent: &Path) -> Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
