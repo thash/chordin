@@ -16,6 +16,12 @@ chordin runs the `CREATE TABLE` statement it finds in the file and no other stat
 a longer setup script also works. When the file has several `CREATE TABLE` statements,
 pick one with `--table db.events`.
 
+A statement taken from a server can name what only that server has: a cluster in
+`ON CLUSTER`, a storage policy, a disk, or a volume in the `TTL`. When `clickhouse local`
+refuses the statement for one of these, chordin leaves that part out and says so in a note.
+None of them changes what a query reads. A statement saved without `FORMAT TSVRaw`, on one
+line with `\n` in it, is read as well.
+
 ## The sample
 
 A sample has to keep the value ranges of the table. Two common shortcuts do not:

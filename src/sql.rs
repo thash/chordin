@@ -390,6 +390,102 @@ pub fn rewrite_engine(ddl: &str) -> Result<String> {
     ))
 }
 
+/// Text as it was before the TSV format escaped it: `\n` becomes a line break, `\'` a quote.
+pub fn unescape_tsv(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some(other @ ('\'' | '\\')) => out.push(other),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The CREATE TABLE statement without its `ON CLUSTER name`. None when it has none.
+pub fn without_on_cluster(ddl: &str) -> Option<String> {
+    let mask = code_mask(ddl);
+    let b = ddl.as_bytes();
+    let from = table_name_span(ddl)?.2;
+    let on = find_keywords_from(ddl, &mask, "ON", from)
+        .into_iter()
+        .find(|&on| keyword_at(b, &mask, skip_ws(b, on + 2), "CLUSTER"))?;
+    let name = skip_ws(b, skip_ws(b, on + 2) + "CLUSTER".len());
+    let end = if b.get(name) == Some(&b'\'') {
+        // A name written as a string ends where plain SQL starts again.
+        (name + 1..b.len()).find(|&i| mask[i]).unwrap_or(b.len())
+    } else {
+        read_ident(ddl, name)?.1
+    };
+    Some(format!("{}{}", ddl[..on].trim_end(), &ddl[end..]))
+}
+
+/// The byte range of a clause of the table (`SETTINGS`, `TTL`) in a CREATE TABLE statement:
+/// from its keyword to the next clause of `until`, or to the end of the statement.
+fn table_clause_range(ddl: &str, keyword: &str, until: &[&str]) -> Option<(usize, usize)> {
+    let engine = find_engine(ddl)?;
+    let rest = &ddl[engine.end..];
+    let start = find_table_clause(rest, keyword)?;
+    let end = until
+        .iter()
+        .filter_map(|k| find_table_clause(rest, k))
+        .filter(|&at| at > start)
+        .min()
+        .unwrap_or(rest.len());
+    Some((engine.end + start, engine.end + end))
+}
+
+/// The CREATE TABLE statement without the table settings called `names`. None when it has
+/// none of them.
+pub fn without_settings(ddl: &str, names: &[&str]) -> Option<String> {
+    let (start, end) = table_clause_range(ddl, "SETTINGS", &["COMMENT"])?;
+    let items = split_top_level(&ddl[start + "SETTINGS".len()..end], b',');
+    let kept: Vec<&String> = items
+        .iter()
+        .filter(|item| !names.contains(&item.split('=').next().unwrap_or("").trim()))
+        .collect();
+    if kept.len() == items.len() {
+        return None;
+    }
+    let settings = if kept.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<&str> = kept.iter().map(|s| s.as_str()).collect();
+        format!("SETTINGS {} ", list.join(", "))
+    };
+    Some(
+        format!("{}{}{}", &ddl[..start], settings, &ddl[end..])
+            .trim_end()
+            .to_string(),
+    )
+}
+
+/// The CREATE TABLE statement without the TTL clause of the table. None when it has none.
+/// A TTL of a column is part of the column and stays.
+pub fn without_table_ttl(ddl: &str) -> Option<String> {
+    let (start, end) = table_clause_range(ddl, "TTL", &["SETTINGS", "COMMENT"])?;
+    Some(
+        format!("{}{}", &ddl[..start], &ddl[end..])
+            .trim_end()
+            .to_string(),
+    )
+}
+
 fn read_ident(s: &str, i: usize) -> Option<(String, usize)> {
     let b = s.as_bytes();
     if i >= b.len() {
@@ -733,6 +829,68 @@ mod tests {
             assert_eq!(clause.name, "MergeTree", "{}", ddl);
             assert!(ddl[clause.start..].starts_with("ENGINE"), "{}", ddl);
         }
+    }
+
+    #[test]
+    fn puts_tsv_escapes_back() {
+        assert_eq!(
+            unescape_tsv(
+                "CREATE TABLE t\\n(\\n    `a` String DEFAULT \\'x\\\\y\\'\\n)\\nENGINE = MergeTree"
+            ),
+            "CREATE TABLE t\n(\n    `a` String DEFAULT 'x\\y'\n)\nENGINE = MergeTree"
+        );
+        assert_eq!(unescape_tsv("a\\qb\\"), "a\\qb\\");
+    }
+
+    #[test]
+    fn takes_server_only_parts_out_of_a_create_table() {
+        assert_eq!(
+            without_on_cluster("CREATE TABLE app.events ON CLUSTER default (id UInt32) ENGINE = MergeTree ORDER BY id")
+                .as_deref(),
+            Some("CREATE TABLE app.events (id UInt32) ENGINE = MergeTree ORDER BY id")
+        );
+        assert_eq!(
+            without_on_cluster("CREATE TABLE IF NOT EXISTS t UUID 'abc' ON CLUSTER '{cluster}'\n(id UInt32) ENGINE = MergeTree ORDER BY id")
+                .as_deref(),
+            Some("CREATE TABLE IF NOT EXISTS t UUID 'abc'\n(id UInt32) ENGINE = MergeTree ORDER BY id")
+        );
+        assert_eq!(
+            without_on_cluster("CREATE TABLE t (`on` UInt32, cluster UInt32) ENGINE = MergeTree ORDER BY (`on`, cluster)"),
+            None
+        );
+
+        let ddl = "CREATE TABLE t (id UInt32, d Date, s String TTL d + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY id \
+                   TTL d + INTERVAL 30 DAY TO VOLUME 'cold' SETTINGS storage_policy = 'hot_cold', index_granularity = 4096";
+        assert_eq!(
+            without_settings(ddl, &["storage_policy", "disk"]).as_deref(),
+            Some("CREATE TABLE t (id UInt32, d Date, s String TTL d + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY id \
+                  TTL d + INTERVAL 30 DAY TO VOLUME 'cold' SETTINGS index_granularity = 4096")
+        );
+        assert_eq!(
+            without_table_ttl(ddl).as_deref(),
+            Some("CREATE TABLE t (id UInt32, d Date, s String TTL d + INTERVAL 1 DAY) ENGINE = MergeTree ORDER BY id \
+                  SETTINGS storage_policy = 'hot_cold', index_granularity = 4096")
+        );
+        // The only setting goes, and the keyword with it.
+        assert_eq!(
+            without_settings("CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id SETTINGS disk = 's3_disk'", &["storage_policy", "disk"])
+                .as_deref(),
+            Some("CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id")
+        );
+        assert_eq!(
+            without_settings(
+                "CREATE TABLE t (id UInt32) ENGINE = MergeTree ORDER BY id",
+                &["disk"]
+            ),
+            None
+        );
+        assert_eq!(without_settings(ddl, &["disk"]), None);
+        assert_eq!(
+            without_table_ttl(
+                "CREATE TABLE t (id UInt32, ttl Date) ENGINE = MergeTree ORDER BY ttl"
+            ),
+            None
+        );
     }
 
     #[test]

@@ -121,6 +121,27 @@ pub struct Table {
     pub notes: Vec<String>,
 }
 
+const ON_CLUSTER: &str = "ON CLUSTER";
+const STORAGE: &str = "the storage policy";
+const TABLE_TTL: &str = "TTL";
+
+/// The statement without the part clickhouse-local refused it for, and the name of that
+/// part. None when the error is about something else, or the part is not found.
+fn without_server_part(statement: &str, error: &str) -> Option<(String, &'static str)> {
+    if error.contains("CLUSTER_DOESNT_EXIST") || error.contains("Requested cluster") {
+        return Some((sql::without_on_cluster(statement)?, ON_CLUSTER));
+    }
+    if error.contains("UNKNOWN_POLICY") || error.contains("UNKNOWN_DISK") {
+        let rewritten = sql::without_settings(statement, &["storage_policy", "disk"])?;
+        return Some((rewritten, STORAGE));
+    }
+    // A TTL that moves parts TO DISK or TO VOLUME. The trial tables have no TTL anyway.
+    if error.contains("BAD_TTL_EXPRESSION") {
+        return Some((sql::without_table_ttl(statement)?, TABLE_TTL));
+    }
+    None
+}
+
 /// Settings that change how a sorting key behaves and exist in every build.
 const CARRIED_SETTINGS: [&str; 3] = [
     "index_granularity",
@@ -145,6 +166,15 @@ impl Table {
             .with_context(|| format!("could not read {}", schema_file.display()))?;
         // Some editors put a byte order mark in front of the text.
         let text = text.trim_start_matches('\u{feff}');
+        // `clickhouse client -q "SHOW CREATE TABLE t" > schema.sql` writes the statement on
+        // one line, with `\n` for each line break and `\'` for each quote.
+        let unescaped = text.contains("\\n") && !text.trim_end().contains('\n');
+        let text = if unescaped {
+            sql::unescape_tsv(text)
+        } else {
+            text.to_string()
+        };
+        let text = text.as_str();
         let mut found: Vec<(Option<String>, String, String)> = sql::split_statements(text)
             .into_iter()
             .filter_map(|stmt| sql::parse_table_name(&stmt).map(|(db, name)| (db, name, stmt)))
@@ -188,14 +218,34 @@ impl Table {
         let database = database.unwrap_or_else(|| "default".to_string());
 
         let scratch = work.join("schema");
-        let create = format!(
-            "CREATE DATABASE IF NOT EXISTS {};\n{}\n;\n",
-            sql::quote_ident(&database),
-            sql::rewrite_engine(&statement)?
-        );
-        local
-            .run(&scratch, &create, Mode::Strict)
-            .context("the CREATE TABLE statement does not run on clickhouse-local")?;
+        // A statement taken from a server can name things only that server has: a cluster,
+        // a storage policy, a disk or a volume. None of them changes what a query reads, so
+        // when clickhouse-local refuses the statement for one of them, that part is taken
+        // out and the statement tried again.
+        let written = statement.clone();
+        let mut statement = statement;
+        let mut left_out: Vec<&str> = Vec::new();
+        loop {
+            let create = format!(
+                "CREATE DATABASE IF NOT EXISTS {};\n{}\n;\n",
+                sql::quote_ident(&database),
+                sql::rewrite_engine(&statement)?
+            );
+            let error = match local.run(&scratch, &create, Mode::Strict) {
+                Ok(_) => break,
+                Err(error) => error,
+            };
+            match without_server_part(&statement, &format!("{:#}", error)) {
+                Some((rewritten, part)) => {
+                    statement = rewritten;
+                    left_out.push(part);
+                }
+                None => {
+                    return Err(error)
+                        .context("the CREATE TABLE statement does not run on clickhouse-local")
+                }
+            }
+        }
 
         let describe = format!(
             "SELECT engine, engine_full, partition_key, sorting_key, primary_key, sampling_key, \
@@ -235,9 +285,16 @@ impl Table {
                 }
             }
         }
+        // Settings that were taken out of the statement are settings the copy lacks too.
+        for name in ["storage_policy", "disk"] {
+            if left_out.contains(&STORAGE) && sql::without_settings(&written, &[name]).is_some() {
+                clauses.settings.push(name.to_string());
+            }
+        }
         clauses.primary_key = sql::find_keyword(&row.engine_full, "PRIMARY KEY").is_some();
         clauses.sample_by = row.sampling_key.clone();
-        clauses.ttl = sql::find_table_clause(&row.engine_full, "TTL").is_some();
+        clauses.ttl = sql::find_table_clause(&row.engine_full, "TTL").is_some()
+            || left_out.contains(&TABLE_TTL);
         if let Some(written) = sql::find_engine(&statement) {
             if written.name.starts_with("Replicated") {
                 clauses.replicated = written.name;
@@ -246,6 +303,24 @@ impl Table {
 
         let sorting_key = sql::parse_key_list(&row.sorting_key);
         let mut notes = Vec::new();
+        if unescaped {
+            notes.push(
+                "the schema file has its line breaks written out as \\n, as SHOW CREATE TABLE prints them without FORMAT TSVRaw; it was read with the line breaks put back"
+                    .to_string(),
+            );
+        }
+        if left_out.contains(&ON_CLUSTER) {
+            notes.push(
+                "ON CLUSTER is left out of the statement: the trial tables are on this machine"
+                    .to_string(),
+            );
+        }
+        if left_out.contains(&STORAGE) {
+            notes.push(
+                "the storage policy of the table is left out: clickhouse-local does not have the disks of the server, and where a part is stored does not change what a query reads"
+                    .to_string(),
+            );
+        }
         if sql::parse_key_list(&row.primary_key) != sorting_key {
             notes.push(format!(
                 "PRIMARY KEY ({}) differs from ORDER BY; trial tables use the whole ORDER BY as primary key",

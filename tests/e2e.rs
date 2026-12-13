@@ -433,6 +433,39 @@ fn says_when_a_query_reads_the_table_more_than_once() {
 }
 
 #[test]
+fn reads_a_statement_that_names_what_only_a_server_has() {
+    let Some(bin) = clickhouse() else { return };
+    let fixture = Fixture::new("server-parts", bin);
+    // A cluster, a storage policy and a volume this machine does not have, saved the way
+    // `clickhouse client -q "SHOW CREATE TABLE ..."` prints it: on one line.
+    let schema = fixture.write(
+        "schema.sql",
+        "CREATE TABLE shop.events ON CLUSTER prod\\n(\\n    `id` UInt64,\\n    `tenant` UInt32,\\n    `day` Date,\\n    `kind` LowCardinality(String),\\n    `value` Float64\\n)\\nENGINE = MergeTree\\nORDER BY id\\nTTL day + toIntervalYear(100) TO VOLUME \\'cold\\'\\nSETTINGS storage_policy = \\'hot_cold\\', index_granularity = 4096\n",
+    );
+    let queries = fixture.write("queries.sql", QUERIES);
+    let mut opts = fixture.options(&schema, &queries, None);
+    opts.columns = vec!["tenant".to_string()];
+    let outcome = try_orderings(&opts).unwrap();
+    assert_eq!(outcome.current, ["id"]);
+    assert_eq!(outcome.table.settings, ["index_granularity = 4096"]);
+    assert!(outcome.table.clauses.ttl);
+    assert_eq!(outcome.table.clauses.settings, ["storage_policy"]);
+    for expected in [
+        "line breaks written out as \\n",
+        "ON CLUSTER is left out of the statement",
+        "the storage policy of the table is left out",
+        "TTL is not carried over to the trial tables",
+    ] {
+        assert!(
+            outcome.notes.iter().any(|n| n.contains(expected)),
+            "no note with {:?} in {:?}",
+            expected,
+            outcome.notes
+        );
+    }
+}
+
+#[test]
 fn the_rebuild_statement_runs_on_a_table_with_a_primary_key_clause() {
     let Some(bin) = clickhouse() else { return };
     let fixture = Fixture::new("primary-key", bin);

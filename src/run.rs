@@ -413,10 +413,12 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
         let total = search::count(n, n);
         if total > opts.max_trials {
             bail!(
-                "the {} key columns can be ordered in {} ways, more than --max-trials {}",
+                "the {} key columns can be ordered in {} ways, more than --max-trials {}; \
+                 pass --max-trials {} to try them all",
                 n,
                 total,
-                opts.max_trials
+                opts.max_trials,
+                total
             );
         }
         notes.push(format!(
