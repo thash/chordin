@@ -234,7 +234,22 @@ fn check_record_path(path: &Path) -> Result<()> {
             bail!("--record: there is no directory {}", parent.display());
         }
     }
-    Ok(())
+    // Opening the file for writing says whether the run can write it. A file that is there
+    // keeps its content until the run is over, and one that is not is not left behind.
+    let opened = if path.exists() {
+        std::fs::OpenOptions::new().append(true).open(path)
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .inspect(|_| {
+                let _ = std::fs::remove_file(path);
+            })
+    };
+    opened
+        .map(|_| ())
+        .with_context(|| format!("--record: cannot write {}", path.display()))
 }
 
 fn pull_command(args: PullArgs) -> Result<()> {
@@ -294,24 +309,24 @@ fn try_command(args: TryArgs) -> Result<()> {
     };
     let outcome = try_orderings(&opts)?;
     let record = record::write(&outcome)?;
-    if let Some(path) = &args.record {
-        std::fs::write(path, &record)
-            .with_context(|| format!("could not write {}", path.display()))?;
-    }
+    // The report comes first: a record that cannot be written after all does not cost the
+    // run its result.
     if args.json {
         print!("{}", record);
     } else {
         print!("{}", text::render(&outcome, args.top, args.color.style())?);
     }
+    if let Some(dir) = &outcome.work_dir {
+        eprintln!("work directory left in place: {}", dir.display());
+    }
     if let Some(path) = &args.record {
+        std::fs::write(path, &record)
+            .with_context(|| format!("could not write {}", path.display()))?;
         eprintln!(
             "\nrecord: {}  (chordin show {} prints this report again)",
             path.display(),
             path.display()
         );
-    }
-    if let Some(dir) = &outcome.work_dir {
-        eprintln!("work directory left in place: {}", dir.display());
     }
     Ok(())
 }
