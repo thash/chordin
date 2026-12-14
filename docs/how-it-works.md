@@ -170,15 +170,32 @@ look less selective than they are, and keys with several columns look worse than
 covers the same share of the data as in the real table. [datasets.md](datasets.md) compares
 percentages measured this way with those of the full tables.
 
-Smaller granules do not correct a query that stops at its `LIMIT`. Such a query reads until
-it has its rows, which is about as many rows in the sample as in the table, and that is a
-larger share of the sample. On a table of 2,000,000 rows, `WHERE user_id = 77 LIMIT 5` read
-2.5% of the table and 37% of a sample of one row in ten. A query that filters and has no
-`LIMIT` read the same share of both. When the data file is a sample, chordin asks
-`EXPLAIN ESTIMATE` how many rows the index selects for each query that has a `LIMIT` of its
-own, outside any subquery, and no `JOIN`, and a note names the queries that read clearly
-fewer: they stopped before the end. Their share of the table is lower than the report shows,
-by up to the sampling ratio.
+Smaller granules do not correct a query that stops at its `LIMIT`. Such a query can read
+until it has its rows, which is about as many rows in the sample as in the table, and that
+is a larger share of the sample. On a table of 2,000,000 rows, `WHERE user_id = 77 LIMIT 5`
+read 2.5% of the table and 37% of a sample of one row in ten. A query that filters and has
+no `LIMIT` read the same share of both. Not every query that stops at its `LIMIT` reads a
+number of rows this way. In the UK price paid table of [datasets.md](datasets.md), sorted by
+`(county, town, date)`, `WHERE postcode1 = 'SW1A' ORDER BY date DESC LIMIT 20` read 63% of
+a sample of one row in seven and 56% of the full table. So on a sample, the share of a
+query that stops at its `LIMIT` does not predict its share of the table.
+
+chordin leaves these figures as measured and says in a note which way they can be off. When
+the data file is a sample, chordin asks `EXPLAIN ESTIMATE` how many rows the index selects
+for each query that has a `LIMIT` of its own, outside any subquery, and no `JOIN`. A query
+that read clearly fewer stopped before the end, and the note names it:
+
+- A query that stops under today's ordering may read less of the table today than the
+  report shows, by up to the sampling ratio. The best ordering then looks better for this
+  query than it is. The note also gives what the other queries read on average, today and
+  under the best ordering, so that you can see how much of the gain rests on this query.
+- A query that stops under the best ordering may read less of the table under that
+  ordering than the report shows. The best ordering then looks worse for this query than
+  it is.
+
+A query that stops under both orderings is named in both notes: the report cannot say how
+the two orderings compare for it. The ranking does not change. It uses the figures as
+measured, with these queries included.
 
 A projection with `GROUP BY` does not shrink with the sample this way. It keeps one row per
 group, and a sample has more groups per row than the full table. A query that is read from

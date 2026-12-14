@@ -277,13 +277,23 @@ fn shrinks_granules_when_the_data_is_a_sample() {
     let stops: Vec<&String> = outcome
         .notes
         .iter()
-        .filter(|n| n.contains("LIMIT before reading"))
+        .filter(|n| n.contains("before reading all the rows the index selected"))
         .collect();
-    assert_eq!(stops.len(), 1, "{:?}", outcome.notes);
+    // Five rows of one kind in ten come early under any ordering: q3 stops under both.
+    assert_eq!(stops.len(), 2, "{:?}", outcome.notes);
     assert!(
-        stops[0].starts_with("q3 stops at its LIMIT") && stops[0].contains("by up to 10×"),
+        stops[0].starts_with("q3 stops at its LIMIT under today's ordering,")
+            && stops[0].contains("by up to 10×")
+            && stops[0].contains("the best ordering looks better for it than it is")
+            && stops[0].contains(". The other queries read "),
         "{}",
         stops[0]
+    );
+    assert!(
+        stops[1].starts_with("q3 stops at its LIMIT under the best ordering,")
+            && stops[1].ends_with("the best ordering looks worse for it than it is"),
+        "{}",
+        stops[1]
     );
 
     // A tenant has about 600 rows. With 8192-row granules the best ordering cannot read

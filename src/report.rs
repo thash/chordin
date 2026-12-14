@@ -26,6 +26,24 @@ pub fn score(trial: &Trial, queries: &[Query], total_rows: u64) -> f64 {
     read / (weights * total_rows as f64)
 }
 
+/// [`score`] over the queries `keep` lets through, by their place in the workload. None when
+/// there is nothing to average: no such query, or weights that add up to nothing.
+pub fn score_over(
+    trial: &Trial,
+    queries: &[Query],
+    total_rows: u64,
+    keep: impl Fn(usize) -> bool,
+) -> Option<f64> {
+    let (mut read, mut weights) = (0.0, 0.0);
+    for (i, (metric, query)) in trial.queries.iter().zip(queries).enumerate() {
+        if keep(i) {
+            read += query.weight * metric.charged_rows(total_rows) as f64;
+            weights += query.weight;
+        }
+    }
+    (weights > 0.0 && total_rows > 0).then(|| read / (weights * total_rows as f64))
+}
+
 pub fn scores(outcome: &Outcome) -> Vec<f64> {
     outcome
         .trials

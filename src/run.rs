@@ -275,6 +275,92 @@ fn factor_of(table_rows: u64, sample_rows: u64) -> String {
     }
 }
 
+/// What a sample leaves open about the queries that stop at their LIMIT: one note for those
+/// that stop under today's ordering, one for those that stop under the best ordering. A
+/// query that stops under both is in both notes, and nothing is said about which of its two
+/// figures is further off.
+///
+/// Such a query can read a number of rows rather than a share of them: about as many from a
+/// sample as from the table. Smaller granules do not correct that, and its share of the
+/// sample is then too large, by up to the sampling ratio. Not every such query does, and
+/// the data file does not tell which, so the figures stay as measured and the notes say
+/// which way they can be off.
+fn limit_notes(outcome: &Outcome, table_rows: u64) -> Vec<String> {
+    let (queries, trials, total_rows) = (&outcome.queries, &outcome.trials, outcome.total_rows);
+    let factor = factor_of(table_rows, total_rows);
+    // A data file with nearly all the rows of the table: nothing to warn about.
+    if table_rows <= total_rows || factor == "1.0" {
+        return Vec::new();
+    }
+    let today = trials.iter().position(|t| t.key == outcome.current);
+    let best = report::ranking(outcome).first().copied();
+    // The selected rows are known only for a query that can stop at a LIMIT.
+    let stops = |trial: Option<usize>, query: usize| {
+        trial.is_some_and(|t| stopped_early(&trials[t].queries[query]))
+    };
+    let under_today: Vec<usize> = (0..queries.len()).filter(|&i| stops(today, i)).collect();
+    let under_best: Vec<usize> = (0..queries.len())
+        .filter(|&i| best != today && stops(best, i))
+        .collect();
+    let names = |indexes: &[usize]| {
+        let labels: Vec<&str> = indexes.iter().map(|&i| queries[i].label.as_str()).collect();
+        report::and_list(&labels)
+    };
+    // The sentences the two notes share. `ordering` and `place` both name the ordering the
+    // queries stop under: the first as the report calls it, the second after "of the table".
+    let opening = |indexes: &[usize], ordering: &str, place: &str| {
+        let one = indexes.len() == 1;
+        format!(
+            "{} {} at {} LIMIT under {}, before reading all the rows the index selected. The data file does not tell how many rows such a query reads from the table. If it reads about as many as from the data file, its share of the table {} is lower than the one shown, by up to {}× (the table has that many times the rows of the data file)",
+            names(indexes),
+            if one { "stops" } else { "stop" },
+            if one { "its" } else { "their" },
+            ordering,
+            place,
+            factor,
+        )
+    };
+
+    let mut notes = Vec::new();
+    if !under_today.is_empty() {
+        let mut note = opening(&under_today, "today's ordering", "today");
+        if let (Some(today), Some(best)) = (today, best) {
+            if today != best {
+                note.push_str(", and the best ordering looks better for it than it is");
+                // What the two orderings read when these queries are left out.
+                let others = |trial: usize| {
+                    report::score_over(&trials[trial], queries, total_rows, |i| {
+                        !under_today.contains(&i)
+                    })
+                };
+                if let (Some(now), Some(then)) = (others(today), others(best)) {
+                    // One query has no average.
+                    let (subject, of_the_table) = if queries.len() - under_today.len() == 1 {
+                        ("The other query reads", "of the table")
+                    } else {
+                        ("The other queries read", "of the table on average")
+                    };
+                    note.push_str(&format!(
+                        ". {} {} {} today and {} under the best ordering",
+                        subject,
+                        report::pct(now),
+                        of_the_table,
+                        report::pct(then)
+                    ));
+                }
+            }
+        }
+        notes.push(note);
+    }
+    if !under_best.is_empty() {
+        notes.push(format!(
+            "{}, and the best ordering looks worse for it than it is",
+            opening(&under_best, "the best ordering", "under the best ordering")
+        ));
+    }
+    notes
+}
+
 /// `about 20 s left` below a minute (in steps of five seconds), `about 3 min left` above.
 fn time_left(seconds: f64) -> String {
     if seconds < 57.5 {
@@ -727,38 +813,8 @@ fn explore(opts: &TryOptions, work: &Path, started: Instant) -> Result<Outcome> 
             if one { "its" } else { "their" },
         ));
     }
-    // A query that stops at its LIMIT reads a number of rows, not a share of them: about as
-    // many from a sample as from the table. Smaller granules do not correct that, so on a
-    // sample the share of such a query is too large, by up to the sampling ratio.
-    if let Some(table_rows) = opts.table_rows.filter(|rows| *rows > total_rows) {
-        let shown = [
-            trials.iter().position(|t| t.key == outcome.current),
-            report::ranking(&outcome).first().copied(),
-        ];
-        let stops_early: Vec<&str> = queries
-            .iter()
-            .enumerate()
-            // The selected rows are known only for a query that can stop at a LIMIT.
-            .filter(|(i, _)| {
-                shown
-                    .iter()
-                    .flatten()
-                    .any(|&t| stopped_early(&trials[t].queries[*i]))
-            })
-            .map(|(_, q)| q.label.as_str())
-            .collect();
-        let factor = factor_of(table_rows, total_rows);
-        // A data file with nearly all the rows of the table: nothing to warn about.
-        if !stops_early.is_empty() && factor != "1.0" {
-            let one = stops_early.len() == 1;
-            notes.push(format!(
-                "{} {} at {} LIMIT before reading all the rows the index selected. Such a query reads about as many rows from the data file as it would from the table, so its share of the table is lower than the one shown, by up to {}× (the table has that many times the rows of the data file)",
-                report::and_list(&stops_early),
-                if one { "stops" } else { "stop" },
-                if one { "its" } else { "their" },
-                factor,
-            ));
-        }
+    if let Some(table_rows) = opts.table_rows {
+        notes.extend(limit_notes(&outcome, table_rows));
     }
     // Queries that ran under the current ordering but failed under another one.
     for (i, query) in queries.iter().enumerate() {
@@ -912,6 +968,87 @@ mod tests {
         assert_eq!(factor_of(2_000_000, 200_855), "10");
         assert_eq!(factor_of(12_525_825, 3_129_975), "4.0");
         assert_eq!(factor_of(1_000_000, 400_000), "2.5");
+    }
+
+    #[test]
+    fn says_which_way_a_query_that_stops_at_its_limit_can_be_off() {
+        use crate::report::tests::outcome;
+        const QUERIES: [&str; 4] = [
+            "SELECT * FROM d.t WHERE b = 1 LIMIT 5",
+            "SELECT * FROM d.t WHERE b = 2 ORDER BY b LIMIT 5",
+            "SELECT count() FROM d.t WHERE b = 3",
+            "SELECT count() FROM d.t WHERE b = 4",
+        ];
+        const SHARED: &str = "before reading all the rows the index selected. The data file does not tell how many rows such a query reads from the table. If it reads about as many as from the data file, its share of the table";
+        const SCALE: &str = "is lower than the one shown, by up to 10× (the table has that many times the rows of the data file)";
+        let selected = |outcome: &mut Outcome, trial: usize, query: usize| {
+            outcome.trials[trial].queries[query].selected_rows = Some(1000)
+        };
+
+        // A data file of 1,000 rows: what q1 to q4 read today (a) and under (b).
+        let mut two = outcome(
+            &QUERIES,
+            &[
+                (&["a"], &[100, 1000, 1000, 600], 10),
+                (&["b"], &[50, 40, 100, 20], 10),
+            ],
+        );
+        two.queries[2].weight = 2.0;
+        // q1 stops under both orderings, q2 only under the best one: under today's it read
+        // all the rows the index selected. q3 and q4 have no LIMIT.
+        selected(&mut two, 0, 0);
+        selected(&mut two, 1, 0);
+        selected(&mut two, 0, 1);
+        selected(&mut two, 1, 1);
+        // Without q1 the queries read (1000 + 2 x 1000 + 600) of 4 x 1,000 rows today and
+        // (40 + 2 x 100 + 20) under (b).
+        assert_eq!(
+            limit_notes(&two, 10_000),
+            [
+                format!("q1 stops at its LIMIT under today's ordering, {SHARED} today {SCALE}, and the best ordering looks better for it than it is. The other queries read 90% of the table on average today and 6.5% under the best ordering"),
+                format!("q1 and q2 stop at their LIMIT under the best ordering, {SHARED} under the best ordering {SCALE}, and the best ordering looks worse for it than it is"),
+            ]
+        );
+        // The data file has all the rows of the table, or nearly all.
+        assert!(limit_notes(&two, 1000).is_empty());
+        assert!(limit_notes(&two, 1040).is_empty());
+
+        // Two queries stop under today's ordering only, and one other is left: it has no
+        // average.
+        let mut three = outcome(
+            &QUERIES[..3],
+            &[
+                (&["a"], &[100, 200, 1000], 10),
+                (&["b"], &[50, 40, 100], 10),
+            ],
+        );
+        selected(&mut three, 0, 0);
+        selected(&mut three, 0, 1);
+        assert_eq!(
+            limit_notes(&three, 2500),
+            [format!("q1 and q2 stop at their LIMIT under today's ordering, {SHARED} today is lower than the one shown, by up to 2.5× (the table has that many times the rows of the data file), and the best ordering looks better for it than it is. The other query reads 100% of the table today and 10% under the best ordering")]
+        );
+        // Every query stops today: there is no other query to speak of.
+        selected(&mut three, 0, 2);
+        three.trials[0].queries[2].read_rows = 300;
+        let notes = limit_notes(&three, 10_000);
+        assert_eq!(notes.len(), 1, "{:?}", notes);
+        assert!(
+            notes[0].starts_with("q1, q2 and q3 stop at their LIMIT under today's ordering,")
+                && notes[0].ends_with("the best ordering looks better for it than it is"),
+            "{}",
+            notes[0]
+        );
+
+        // No ordering reads less than today's: there is no best ordering to compare with.
+        let mut alone = outcome(&QUERIES[..1], &[(&["a"], &[100], 10)]);
+        selected(&mut alone, 0, 0);
+        assert_eq!(
+            limit_notes(&alone, 10_000),
+            [format!(
+                "q1 stops at its LIMIT under today's ordering, {SHARED} today {SCALE}"
+            )]
+        );
     }
 
     #[test]
